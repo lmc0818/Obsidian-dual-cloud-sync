@@ -1,5 +1,8 @@
 # Dual Cloud Sync
 
+[![最新版本](https://img.shields.io/github/v/release/lmc0818/Obsidian-dual-cloud-sync)](https://github.com/lmc0818/Obsidian-dual-cloud-sync/releases)
+[![许可证](https://img.shields.io/github/license/lmc0818/Obsidian-dual-cloud-sync)](./LICENSE)
+
 Obsidian 双云同步插件，可自由切换 **百度网盘（官方 OpenAPI）** 与 **夸克网盘（Web API）**。云端保存**真实目录与文件**，脱离 Obsidian 也可直接在网盘客户端浏览、下载和编辑；同时提供「先读清单、按需下载」模式以控制本地拉取量。
 
 ## 核心特性
@@ -15,18 +18,26 @@ Obsidian 双云同步插件，可自由切换 **百度网盘（官方 OpenAPI）
 
 ## 安装
 
-1. 下载本仓库 `dist/dual-cloud-sync/` 下的三个文件：`main.js`、`manifest.json`、`styles.css`。
-2. 放到 `<你的 Vault>/.obsidian/plugins/dual-cloud-sync/`。
-3. 在 Obsidian 中打开「设置 → 第三方插件」，刷新并启用 **Dual Cloud Sync**。
+### 方式一：从 GitHub Releases 安装（推荐）
 
-也可以从源码构建：
+1. 打开 [Releases](https://github.com/lmc0818/Obsidian-dual-cloud-sync/releases)，下载最新版本（当前 [v0.4.8](https://github.com/lmc0818/Obsidian-dual-cloud-sync/releases/tag/v0.4.8)）附件中的 `main.js`、`manifest.json`、`styles.css`。
+2. 放到 `<你的 Vault>/.obsidian/plugins/dual-cloud-sync/`（目录不存在则新建）。
+3. 在 Obsidian 中打开「设置 → 第三方插件」，点击「重新扫描插件」并启用 **Dual Cloud Sync**。
+
+升级时只需用新 Release 的三个文件覆盖同名文件，再重载插件；`data.json`（账号配置与同步基线）会保留，不会被覆盖。
+
+### 方式二：从仓库发布目录安装
+
+直接复制本仓库 `dist/dual-cloud-sync/` 下的 `main.js`、`manifest.json`、`styles.css` 到同一插件目录，后续步骤同上。
+
+### 方式三：从源码构建
 
 ```bash
 npm install
 npm run package
 ```
 
-构建产物在 `dist/dual-cloud-sync/`。
+`npm run package` 会执行 TypeScript 类型检查、77 项单元测试与 esbuild 打包，产物输出到 `dist/dual-cloud-sync/`。
 
 ## 配置
 

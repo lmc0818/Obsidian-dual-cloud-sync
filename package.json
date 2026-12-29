@@ -1,0 +1,31 @@
+{
+  "name": "dual-cloud-sync",
+  "version": "0.4.8",
+  "private": true,
+  "description": "Obsidian 双云同步插件：可选百度网盘或夸克网盘，云端保持真实目录与文件，支持双向镜像与云端清单按需下载",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lmc0818/Obsidian-dual-cloud-sync.git"
+  },
+  "homepage": "https://github.com/lmc0818/Obsidian-dual-cloud-sync#readme",
+  "bugs": {
+    "url": "https://github.com/lmc0818/Obsidian-dual-cloud-sync/issues"
+  },
+  "keywords": ["obsidian", "obsidian-plugin", "baidu-netdisk", "quark", "sync"],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test \"tests/*.test.ts\"",
+    "check": "npm run typecheck && npm test",
+    "build": "node scripts/build.mjs",
+    "package": "npm run check && npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.19",
+    "esbuild": "0.25.12",
+    "obsidian": "1.14.4",
+    "qrcode-generator": "^2.0.4",
+    "tsx": "4.23.15",
+    "typescript": "6.0.3"
+  },
+  "license": "MIT"
+}

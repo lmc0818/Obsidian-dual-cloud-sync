@@ -1,0 +1,724 @@
+import {
+  encodeSha1HashContext,
+  INITIAL_SHA1_STATE,
+  md5Base64,
+  md5Hex,
+  sha1Hex,
+  updateSha1State,
+  type Sha1State,
+} from '../hash.ts';
+import { assertAllowedUrl, utf8ToBase64 } from '../provider.ts';
+import type {
+  AccountInfo,
+  CloudObject,
+  CloudProvider,
+  HttpRequester,
+  HttpRequest,
+  HttpResponse,
+} from '../types.ts';
+
+const DRIVE_ORIGIN = 'https://drive-pc.quark.cn';
+const DRIVE_API = `${DRIVE_ORIGIN}/1/clouddrive`;
+const PAN_ORIGIN = 'https://pan.quark.cn';
+const PAGE_SIZE = 50;
+const MAX_PAGES = 10000;
+const OSS_USER_AGENT = 'aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit';
+const QUARK_WEB_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/3.14.2 Chrome/112.0.5615.165 Electron/24.1.3.8 Safari/537.36 Channel/pckk_other_ch';
+const AUTH_CODES = new Set(['NO_AUTH', 'AUTH_ERROR', 'AUTH_ERROR:50051', 'AUTH_ERROR:50052']);
+const OK_CODES = new Set(['OK', '0', '200', '2000000']);
+
+export class QuarkAuthenticationError extends Error {
+  constructor(status = 401) {
+    super('夸克登录已失效，请重新扫码登录或更新 Cookie');
+    this.name = 'QuarkAuthenticationError';
+    Object.assign(this, { status });
+  }
+}
+
+interface QuarkEntry {
+  fid: string;
+  name: string;
+  isDirectory: boolean;
+  size: number;
+  updatedAt?: number;
+  hash?: string;
+}
+
+export interface QuarkClientOptions {
+  cookie: string;
+  remoteDirName: string;
+  onCookieRefreshed?: (cookie: string) => Promise<void>;
+}
+
+export class QuarkCloudProvider implements CloudProvider {
+  readonly id = 'quark' as const;
+  private cookie: string;
+  private readonly dirName: string;
+  private readonly onCookieRefreshed?: (cookie: string) => Promise<void>;
+  private rootFid: string | undefined;
+  private readonly downloadUrlCache = new Map<string, { url: string; expiresAt: number }>();
+
+  constructor(
+    private readonly http: HttpRequester,
+    options: QuarkClientOptions,
+  ) {
+    this.cookie = options.cookie;
+    this.dirName = options.remoteDirName.trim().replace(/^\/+|\/+$/g, '') || 'Obsidian Dual Sync';
+    this.onCookieRefreshed = options.onCookieRefreshed;
+  }
+
+  get sessionCookie(): string {
+    return this.cookie;
+  }
+
+  async checkConnection(): Promise<AccountInfo> {
+    const url = new URL(`${PAN_ORIGIN}/account/info`);
+    url.searchParams.set('fr', 'pc');
+    url.searchParams.set('platform', 'pc');
+    const info = asRecord(await this.api(url.toString(), 'GET'));
+    const drive = asRecord(await this.api(`${DRIVE_API}/file/sort`, 'GET', {
+      pdir_fid: '0', _page: '1', _size: '1', _fetch_total: '1', _fetch_sub_dirs: '0',
+      fetch_all_file: '1', fetch_risk_file_name: '1',
+    }));
+    if (!Array.isArray(drive.list)) throw new Error('夸克目录读取失败');
+    const uid = info.user_id ?? info.uid ?? info.account_id ?? info.member_id;
+    const nickname = typeof info.nickname === 'string' ? info.nickname
+      : typeof info.user_name === 'string' ? info.user_name : undefined;
+    return {
+      accountId: uid !== undefined ? String(uid) : undefined,
+      displayName: nickname,
+    };
+  }
+
+  async ensureRoot(): Promise<string> {
+    if (this.rootFid) return this.rootFid;
+    const existing = await this.findChildByName('0', this.dirName);
+    if (existing) {
+      if (!existing.isDirectory) throw new Error(`夸克根目录名被同名文件占用：${this.dirName}`);
+      this.rootFid = existing.fid;
+      return existing.fid;
+    }
+    const created = await this.api(`${DRIVE_API}/file`, 'POST', {}, {
+      pdir_fid: '0',
+      file_name: this.dirName,
+      dir_init_lock: false,
+      dir_path: '',
+    });
+    const record = asRecord(created);
+    const file = asRecord(record.file ?? record);
+    const fid = file.fid ?? file.id;
+    if (fid !== undefined && String(fid)) {
+      this.rootFid = String(fid);
+      return this.rootFid;
+    }
+    const raced = await this.findChildByName('0', this.dirName);
+    if (raced?.isDirectory) {
+      this.rootFid = raced.fid;
+      return this.rootFid;
+    }
+    throw new Error(`夸克未确认根目录创建成功：${this.dirName}`);
+  }
+
+  async listAll(): Promise<CloudObject[]> {
+    const root = await this.ensureRoot();
+    const queue: Array<{ fid: string; prefix: string }> = [{ fid: root, prefix: '' }];
+    const visited = new Set<string>();
+    const result: CloudObject[] = [];
+    while (queue.length > 0) {
+      const { fid, prefix } = queue.shift()!;
+      if (visited.has(fid)) continue;
+      visited.add(fid);
+      const entries = await this.listDirectory(fid);
+      for (const entry of entries) {
+        const path = prefix ? `${prefix}/${entry.name}` : entry.name;
+        if (entry.isDirectory) {
+          queue.push({ fid: entry.fid, prefix: path });
+        } else {
+          result.push({ path, size: entry.size, updatedAt: entry.updatedAt, hash: entry.hash });
+        }
+      }
+    }
+    return result;
+  }
+
+  async read(relativePath: string): Promise<Uint8Array> {
+    const root = await this.ensureRoot();
+    const entry = await this.resolvePath(root, relativePath);
+    if (!entry || entry.isDirectory) throw new Error(`夸克中未找到文件：${relativePath}`);
+
+    let lastReason = '';
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      // Reuse a recent signed URL to avoid repeated /file/download calls during plan + apply.
+      let url = attempt === 0 ? this.cachedDownloadUrl(entry.fid) : undefined;
+      if (!url) {
+        // The download endpoint may return either an array or { list: [...] }.
+        const payload = await this.api(`${DRIVE_API}/file/download`, 'POST', {}, { fids: [entry.fid] });
+        const envelope = asRecord(payload);
+        const candidates: unknown = Array.isArray(payload) ? payload : envelope.list;
+        const records = (Array.isArray(candidates) ? candidates : []).map(asRecord);
+        const match = records.find((record) => String(record.fid ?? record.file_id ?? '') === entry.fid)
+          ?? (records.length === 1 && recordHasNoId(records[0]) ? records[0] : undefined);
+        url = firstString(match?.download_url, match?.url, envelope.download_url);
+        if (!url) {
+          lastReason = records.length === 0
+            ? `响应中无文件条目（keys: ${Object.keys(envelope).slice(0, 8).join(',') || '数组空'}）`
+            : `条目 ${entry.fid} 缺少 download_url`;
+          if (attempt < 2) await delay(250 * (attempt + 1));
+          continue;
+        }
+        this.downloadUrlCache.set(entry.fid, { url, expiresAt: Date.now() + 60_000 });
+      }
+      assertAllowedUrl(url, ['drive-pc.quark.cn', 'pan.quark.cn'], ['.pds.quark.cn', '.drive.quark.cn']);
+      let response: HttpResponse;
+      try {
+        response = await this.request({
+          url,
+          method: 'GET',
+          headers: {
+            Accept: 'application/octet-stream,*/*',
+            Referer: `${PAN_ORIGIN}/`,
+            'User-Agent': QUARK_WEB_USER_AGENT,
+          },
+          purpose: 'download',
+          responseKind: 'arraybuffer',
+        });
+      } catch (error) {
+        if (attempt === 2) throw error;
+        lastReason = error instanceof Error ? error.message : String(error);
+        await delay(250 * (attempt + 1));
+        continue;
+      }
+      if (response.status === 401 || response.status === 403) {
+        this.downloadUrlCache.delete(entry.fid);
+        if (response.status === 403 && attempt < 2) {
+          lastReason = '下载链接返回 HTTP 403';
+          await delay(250 * (attempt + 1));
+          continue;
+        }
+        throw new QuarkAuthenticationError(response.status);
+      }
+      if (response.status !== 200) {
+        throw new Error(`夸克下载失败（HTTP ${response.status}）：${relativePath}`);
+      }
+      if (response.data.byteLength !== entry.size) {
+        throw new Error(`夸克下载长度不匹配：${relativePath}`);
+      }
+      return response.data;
+    }
+    throw new Error(`夸克未返回下载地址：${relativePath}（${lastReason}；可稍后重试或在夸克网页端确认文件状态）`);
+  }
+
+  async write(relativePath: string, content: Uint8Array, options?: { overwrite?: boolean }): Promise<void> {
+    const root = await this.ensureRoot();
+    const parts = relativePath.split('/');
+    const fileName = parts.pop()!;
+    let parentId = root;
+    for (const segment of parts) {
+      parentId = await this.ensureFolder(parentId, segment);
+    }
+    const existing = await this.findChildByName(parentId, fileName);
+    if (existing) {
+      if (existing.isDirectory) throw new Error(`夸克中存在同名目录：${relativePath}`);
+      if (!options?.overwrite) {
+        if (existing.size !== content.byteLength) {
+          throw new Error(`夸克中存在同名不同内容对象：${relativePath}`);
+        }
+        return;
+      }
+      await this.deleteByFid(existing.fid);
+    }
+    await this.uploadNewFile(parentId, fileName, content);
+  }
+
+  async delete(relativePath: string): Promise<void> {
+    const root = await this.ensureRoot();
+    if (!relativePath || relativePath.endsWith('/')) throw new Error('夸克删除路径无效');
+    const entry = await this.resolvePath(root, relativePath);
+    if (!entry) return;
+    await this.deleteByFid(entry.fid);
+  }
+
+  private cachedDownloadUrl(fid: string): string | undefined {
+    const cached = this.downloadUrlCache.get(fid);
+    if (!cached) return undefined;
+    if (cached.expiresAt <= Date.now()) {
+      this.downloadUrlCache.delete(fid);
+      return undefined;
+    }
+    return cached.url;
+  }
+
+  private async deleteByFid(fid: string): Promise<void> {
+    this.downloadUrlCache.delete(fid);
+    await this.api(`${DRIVE_API}/file/delete`, 'POST', {}, {
+      action_type: 2,
+      filelist: [fid],
+      exclude_fids: [],
+    });
+  }
+
+  private async uploadNewFile(parentId: string, name: string, content: Uint8Array): Promise<void> {
+    const now = Date.now();
+    const pre = asRecord(await this.api(`${DRIVE_API}/file/upload/pre`, 'POST', {}, {
+      ccp_hash_update: true,
+      parallel_upload: true,
+      pdir_fid: parentId,
+      dir_name: '',
+      size: content.byteLength,
+      file_name: name,
+      format_type: 'application/octet-stream',
+      l_updated_at: now,
+      l_created_at: now,
+    }));
+    const preFid = firstString(pre.fid, pre.file_id);
+    if (isFinished(pre)) {
+      await this.finishUpload(firstString(pre.task_id), firstString(pre.obj_key));
+      await this.confirmUploaded(parentId, name, content.byteLength, preFid);
+      return;
+    }
+    const taskId = requiredString(pre.task_id, '夸克预上传缺少 task_id');
+    const authInfo = requiredString(pre.auth_info, '夸克预上传缺少 auth_info');
+    const hashReply = asRecord(await this.api(`${DRIVE_API}/file/update/hash`, 'POST', {}, {
+      task_id: taskId,
+      md5: md5Hex(content),
+      sha1: await sha1Hex(content),
+    }));
+    if (isFinished(hashReply)) {
+      await this.finishUpload(
+        firstString(hashReply.task_id, taskId),
+        firstString(hashReply.obj_key, pre.obj_key),
+      );
+      await this.confirmUploaded(
+        parentId,
+        name,
+        content.byteLength,
+        firstString(hashReply.fid, hashReply.file_id, hashReply.file, preFid),
+      );
+      return;
+    }
+    const objectKey = requiredString(pre.obj_key, '夸克预上传缺少 obj_key');
+    const bucket = requiredString(pre.bucket, '夸克预上传缺少 bucket');
+    const uploadId = requiredString(pre.upload_id, '夸克预上传缺少 upload_id');
+    const uploadHost = buildUploadHost(bucket, String(pre.upload_url ?? 'pds.quark.cn'));
+    const partSize = positiveNumber(
+      asRecord(pre.metadata).part_size ?? pre.part_size ?? asRecord(pre.__envelope_metadata).part_size,
+    ) ?? 4 * 1024 * 1024;
+    const callback = typeof pre.callback === 'string' ? pre.callback : JSON.stringify(pre.callback ?? {});
+
+    const totalParts = Math.max(1, Math.ceil(content.byteLength / partSize));
+    const supportsHashContext = partSize % 64 === 0;
+    let state: Sha1State = { ...INITIAL_SHA1_STATE };
+    const etags: string[] = [];
+    for (let partNumber = 1; partNumber <= totalParts; partNumber += 1) {
+      const start = (partNumber - 1) * partSize;
+      const part = content.subarray(start, Math.min(start + partSize, content.byteLength));
+      const hashContext = supportsHashContext && partNumber > 1 ? encodeSha1HashContext(state, start) : '';
+      const date = new Date().toUTCString();
+      const authMeta = [
+        'PUT',
+        '',
+        'application/octet-stream',
+        date,
+        ...(hashContext ? [`X-Oss-Hash-Ctx:${hashContext}`] : []),
+        `x-oss-date:${date}`,
+        `x-oss-user-agent:${OSS_USER_AGENT}`,
+        `/${bucket}/${objectKey}?partNumber=${partNumber}&uploadId=${uploadId}`,
+      ].join('\n');
+      const auth = await this.signRequest(taskId, authInfo, authMeta);
+      const authorization = requiredString(auth.auth_key, '夸克分片授权响应缺少 auth_key');
+      const partUrl = `${uploadHost}/${encodeObjectKey(objectKey)}?partNumber=${partNumber}&uploadId=${encodeURIComponent(uploadId)}`;
+      const uploaded = await this.request({
+        url: partUrl,
+        method: 'PUT',
+        purpose: 'upload',
+        body: part,
+        headers: {
+          Authorization: authorization,
+          'Content-Type': 'application/octet-stream',
+          Referer: `${PAN_ORIGIN}/`,
+          ...(hashContext ? { 'X-Oss-Hash-Ctx': hashContext } : {}),
+          'x-oss-date': date,
+          'x-oss-user-agent': OSS_USER_AGENT,
+        },
+      });
+      if (uploaded.status < 200 || uploaded.status >= 300) {
+        throw new Error(`夸克分片 ${partNumber} 上传失败（HTTP ${uploaded.status}）`);
+      }
+      const etag = (uploaded.headers.etag ?? uploaded.headers.ETag ?? '').replace(/^"|"$/g, '');
+      if (!/^[a-f\d]{1,128}$/i.test(etag)) throw new Error('夸克对象存储未返回有效 ETag');
+      etags.push(etag);
+      if (supportsHashContext && partNumber < totalParts) {
+        state = updateSha1State(state, part);
+      }
+    }
+
+    if (etags.length > 0) {
+      const xml = '<?xml version="1.0" encoding="UTF-8"?>\n<CompleteMultipartUpload>\n'
+        + etags.map((etag, index) => `<Part><PartNumber>${index + 1}</PartNumber><ETag>"${etag}"</ETag></Part>`).join('\n')
+        + '\n</CompleteMultipartUpload>';
+      const xmlBytes = new TextEncoder().encode(xml);
+      const contentMd5 = md5Base64(xmlBytes);
+      const callback64 = utf8ToBase64(callback);
+      const date = new Date().toUTCString();
+      const commitMeta = [
+        'POST',
+        contentMd5,
+        'application/xml',
+        date,
+        `x-oss-callback:${callback64}`,
+        `x-oss-date:${date}`,
+        `x-oss-user-agent:${OSS_USER_AGENT}`,
+        `/${bucket}/${objectKey}?uploadId=${uploadId}`,
+      ].join('\n');
+      const commitAuth = await this.signRequest(taskId, authInfo, commitMeta);
+      const commitKey = requiredString(commitAuth.auth_key, '夸克合并授权响应缺少 auth_key');
+      const commitUrl = `${uploadHost}/${encodeObjectKey(objectKey)}?uploadId=${encodeURIComponent(uploadId)}`;
+      const commit = await this.request({
+        url: commitUrl,
+        method: 'POST',
+        purpose: 'upload',
+        body: xmlBytes,
+        headers: {
+          Authorization: commitKey,
+          'Content-Type': 'application/xml',
+          'Content-MD5': contentMd5,
+          Referer: `${PAN_ORIGIN}/`,
+          'x-oss-callback': callback64,
+          'x-oss-date': date,
+          'x-oss-user-agent': OSS_USER_AGENT,
+        },
+      });
+      if (commit.status < 200 || commit.status >= 300) {
+        throw new Error(`夸克分片合并失败（HTTP ${commit.status}）`);
+      }
+    }
+    await this.finishUpload(taskId, objectKey);
+    await this.confirmUploaded(parentId, name, content.byteLength, preFid);
+  }
+
+  private async signRequest(taskId: string, authInfo: string, authMeta: string): Promise<Record<string, unknown>> {
+    return asRecord(await this.api(`${DRIVE_API}/file/upload/auth`, 'POST', {}, {
+      task_id: taskId,
+      auth_info: authInfo,
+      auth_meta: authMeta,
+    }));
+  }
+
+  private async finishUpload(taskId?: string, objKey?: string): Promise<void> {
+    if (!taskId || !objKey) return;
+    await this.api(`${DRIVE_API}/file/upload/finish`, 'POST', {}, { task_id: taskId, obj_key: objKey });
+  }
+
+  private async confirmUploaded(parentId: string, name: string, size: number, fid?: string): Promise<void> {
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      const file = await this.findChildByName(parentId, name);
+      if (file) {
+        if (file.isDirectory || file.size !== size || (fid && file.fid !== fid)) {
+          throw new Error(`夸克上传后的文件校验失败：${name}`);
+        }
+        return;
+      }
+      if (attempt < 5) await delay(400 * (attempt + 1));
+    }
+    throw new Error(`夸克尚未确认文件上传完成：${name}`);
+  }
+
+  private async resolvePath(rootFid: string, relativePath: string): Promise<QuarkEntry | undefined> {
+    const parts = relativePath.split('/');
+    const name = parts.pop()!;
+    let parentId = rootFid;
+    for (const segment of parts) {
+      const folder = await this.findChildByName(parentId, segment);
+      if (!folder?.isDirectory) return undefined;
+      parentId = folder.fid;
+    }
+    return this.findChildByName(parentId, name);
+  }
+
+  private async ensureFolder(parentId: string, name: string): Promise<string> {
+    const existing = await this.findChildByName(parentId, name);
+    if (existing) {
+      if (!existing.isDirectory) throw new Error(`夸克中同名文件占用目录名：${name}`);
+      return existing.fid;
+    }
+    const created = await this.api(`${DRIVE_API}/file`, 'POST', {}, {
+      pdir_fid: parentId,
+      file_name: name,
+      dir_init_lock: false,
+      dir_path: '',
+    });
+    const record = asRecord(created);
+    const file = asRecord(record.file ?? record);
+    const fid = file.fid ?? file.id;
+    if (fid !== undefined && String(fid)) return String(fid);
+    const raced = await this.findChildByName(parentId, name);
+    if (raced?.isDirectory) return raced.fid;
+    throw new Error(`夸克未确认目录创建成功：${name}`);
+  }
+
+  private async findChildByName(parentId: string, name: string): Promise<QuarkEntry | undefined> {
+    const matches = (await this.listDirectory(parentId)).filter((entry) => entry.name === name);
+    if (matches.length > 1) throw new Error(`夸克目录中存在多个同名项目：${name}`);
+    return matches[0];
+  }
+
+  private async listDirectory(parentId: string): Promise<QuarkEntry[]> {
+    const entries: QuarkEntry[] = [];
+    const seen = new Set<string>();
+    let expectedTotal: number | undefined;
+    for (let page = 1; page <= MAX_PAGES; page += 1) {
+      const data = asRecord(await this.api(`${DRIVE_API}/file/sort`, 'GET', {
+        pdir_fid: parentId,
+        _page: String(page),
+        _size: String(PAGE_SIZE),
+        _sort: 'file_name:asc',
+        _fetch_total: '1',
+        _fetch_sub_dirs: '0',
+        fetch_all_file: '1',
+        fetch_risk_file_name: '1',
+      }));
+      const list = data.list;
+      if (!Array.isArray(list)) throw new Error('夸克目录响应不完整');
+      const total = readTotal(data);
+      if (total === undefined) throw new Error('夸克未返回有效目录总数');
+      if (expectedTotal === undefined) expectedTotal = total;
+      else if (expectedTotal !== total) throw new Error('夸克目录在分页期间发生变化，已暂停同步');
+      if (list.length > PAGE_SIZE || entries.length + list.length > total) {
+        throw new Error('夸克分页数据不一致，已暂停同步');
+      }
+      for (const raw of list) {
+        const entry = normalizeEntry(raw);
+        if (seen.has(entry.fid)) throw new Error('夸克分页返回重复文件编号，已暂停同步');
+        seen.add(entry.fid);
+        entries.push(entry);
+      }
+      if (entries.length === total) return entries;
+      if (list.length === 0) throw new Error('夸克分页提前结束，已暂停同步');
+    }
+    throw new Error('夸克目录超过分页安全上限，已暂停同步');
+  }
+
+  private async api(
+    urlOrPath: string,
+    method: 'GET' | 'POST',
+    params: Record<string, string> = {},
+    body?: Record<string, unknown>,
+  ): Promise<Record<string, unknown> | unknown[]> {
+    const url = new URL(urlOrPath);
+    if (url.hostname === 'drive-pc.quark.cn') {
+      url.searchParams.set('pr', 'ucpro');
+      url.searchParams.set('fr', 'pc');
+      url.searchParams.set('uc_param_str', '');
+      url.searchParams.set('__dt', '1000');
+      url.searchParams.set('__t', String(Date.now()));
+    }
+    for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
+    const response = await this.request({
+      url: url.toString(),
+      method,
+      purpose: 'api',
+      body: body ? JSON.stringify(body) : undefined,
+      headers: body ? { 'Content-Type': 'application/json' } : undefined,
+    });
+    if (response.status === 401 || response.status === 403) throw new QuarkAuthenticationError(response.status);
+    if (response.status < 200 || response.status >= 300) {
+      throw new Error(`夸克请求失败（HTTP ${response.status}）`);
+    }
+    let envelope: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(response.text()) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error();
+      envelope = parsed as Record<string, unknown>;
+    } catch {
+      throw new Error('夸克响应无法解析，已暂停同步');
+    }
+    const isAccountInfo = url.hostname === 'pan.quark.cn' && url.pathname === '/account/info';
+    const status = finiteNumber(envelope.status);
+    const codeText = envelope.code === undefined ? undefined : String(envelope.code).toUpperCase();
+    if (status === 401 || status === 403 || Number(envelope.code) === 401 || Number(envelope.code) === 403
+      || AUTH_CODES.has(codeText ?? '')) {
+      throw new QuarkAuthenticationError(status ?? 401);
+    }
+    if (envelope.success === false) throw new Error('夸克 API 返回失败状态');
+    const allowedAccountInfoStatus = isAccountInfo && [0, 200, 2000000].includes(status ?? NaN);
+    if (status !== undefined && (status < 0 || status >= 400) && !allowedAccountInfoStatus) {
+      throw new Error(`夸克 API 返回错误状态 ${status}`);
+    }
+    if (envelope.code !== undefined && Number(envelope.code) !== 0 && !OK_CODES.has(codeText ?? '')) {
+      throw new Error(`夸克 API 返回错误代码 ${String(envelope.code).slice(0, 24)}`);
+    }
+    const setCookie = response.headers['set-cookie'] ?? response.headers['Set-Cookie'];
+    if (setCookie) {
+      const merged = mergeQuarkCookie(this.cookie, setCookie);
+      if (merged !== this.cookie) {
+        this.cookie = merged;
+        await this.onCookieRefreshed?.(merged);
+      }
+    }
+    if (!('data' in envelope)) return envelope;
+    const payload = envelope.data ?? {};
+    if (payload && typeof payload === 'object' && !Array.isArray(payload) && envelope.metadata !== undefined) {
+      return { ...payload as Record<string, unknown>, __envelope_metadata: envelope.metadata };
+    }
+    return payload as Record<string, unknown> | unknown[];
+  }
+
+  private async request(input: HttpRequest & { purpose: 'api' | 'download' | 'upload' }): Promise<HttpResponse> {
+    if (input.purpose === 'api') {
+      assertAllowedUrl(input.url, ['drive-pc.quark.cn', 'pan.quark.cn']);
+    } else if (input.purpose === 'download') {
+      assertAllowedUrl(input.url, ['drive-pc.quark.cn', 'pan.quark.cn'], ['.pds.quark.cn', '.drive.quark.cn']);
+    } else {
+      assertAllowedUrl(input.url, [], ['.pds.quark.cn', '.aliyuncs.com']);
+    }
+    const headers: Record<string, string> = {
+      Accept: 'application/json, text/plain, */*',
+      Origin: PAN_ORIGIN,
+      Referer: `${PAN_ORIGIN}/`,
+      'User-Agent': QUARK_WEB_USER_AGENT,
+      ...(input.headers ?? {}),
+    };
+    if (input.purpose !== 'upload' && /[\r\n]/.test(this.cookie)) {
+      throw new Error('夸克 Cookie 格式无效');
+    }
+    if (input.purpose !== 'upload' && this.cookie) headers.Cookie = this.cookie;
+    return this.http.request({
+      ...input,
+      headers,
+      responseKind: input.responseKind ?? 'text',
+    });
+  }
+}
+
+function normalizeEntry(input: unknown): QuarkEntry {
+  const raw = asRecord(input);
+  const fid = firstString(raw.fid, raw.file_id);
+  const name = firstString(raw.file_name, raw.name);
+  if (!fid || !/^[\w-]{1,512}$/.test(fid) || !name) throw new Error('夸克目录条目无效');
+  const rawTime = raw.updated_at ?? raw.operated_at ?? raw.created_at ?? raw.l_updated_at ?? raw.l_created_at;
+  const timeNumber = finiteNumber(rawTime);
+  const updatedAt = timeNumber !== undefined && timeNumber > 0
+    ? (timeNumber < 1e12 ? timeNumber * 1000 : timeNumber)
+    : undefined;
+  const rawHash = raw.md5 ?? raw.md5_sum ?? raw.content_md5;
+  return {
+    fid,
+    name,
+    isDirectory: Number(raw.dir ?? 0) === 1 || raw.type === 'folder'
+      || raw.file_type === 0 || raw.file_type === '0',
+    size: Math.max(0, Number(raw.size ?? raw.file_size ?? 0) || 0),
+    updatedAt,
+    hash: typeof rawHash === 'string' && /^[a-f\d]{32}$/i.test(rawHash)
+      ? rawHash.toLowerCase() : undefined,
+  };
+}
+
+function buildUploadHost(bucket: string, rawHost: string): string {
+  if (!/^[a-z0-9-]+$/i.test(bucket)) throw new Error('夸克上传 bucket 无效');
+  const input = /^https?:\/\//i.test(rawHost)
+    ? rawHost.replace(/^http:\/\//i, 'https://')
+    : `https://${rawHost}`;
+  const candidate = new URL(input);
+  if (candidate.protocol !== 'https:' || candidate.username || candidate.password || candidate.port
+    || candidate.search || candidate.hash || candidate.pathname !== '/') {
+    throw new Error('夸克上传主机无效');
+  }
+  const isPds = candidate.hostname === 'pds.quark.cn' || candidate.hostname.endsWith('.pds.quark.cn');
+  const isAliyun = candidate.hostname === 'aliyuncs.com' || candidate.hostname.endsWith('.aliyuncs.com');
+  if (!isPds && !isAliyun) throw new Error('夸克上传主机不在允许列表');
+  const hostname = candidate.hostname.startsWith(`${bucket}.`) ? candidate.hostname : `${bucket}.${candidate.hostname}`;
+  return `https://${hostname}`;
+}
+
+function encodeObjectKey(value: string): string {
+  return value.split('/').map((part) => encodeURIComponent(part)).join('/');
+}
+
+function mergeQuarkCookie(cookie: string, setCookie: string): string {
+  const values = new Map<string, string>();
+  for (const part of cookie.split(';')) {
+    const sep = part.indexOf('=');
+    if (sep > 0) values.set(part.slice(0, sep).trim(), part.slice(sep + 1).trim());
+  }
+  const lines = setCookie
+    .split(/[\r\n]+/)
+    .flatMap((line) => line.split(/,\s*(?=[!#$%&'*+.^_`|~0-9A-Za-z-]+=)/));
+  for (const line of lines) {
+    const segments = line.split(';');
+    const pair = /^\s*([^=;\s]+)=([^;\r\n]*)/.exec(segments[0] ?? '');
+    if (!pair) continue;
+    const name = pair[1].trim();
+    if (!/^__[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(name)) continue;
+    const deleted = segments.slice(1).some((attr) => {
+      const normalized = attr.trim().toLowerCase();
+      return normalized === 'max-age=0' || normalized.startsWith('max-age=-');
+    });
+    const value = pair[2].trim();
+    if (deleted || !value) values.delete(name);
+    else values.set(name, value);
+  }
+  return Array.from(values, ([name, value]) => `${name}=${value}`).join('; ');
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function recordHasNoId(record: Record<string, unknown>): boolean {
+  return record.fid === undefined && record.file_id === undefined;
+}
+
+/** Quark returns the directory total in different places depending on API version. */
+function readTotal(data: Record<string, unknown>): number | undefined {
+  const metadata = asRecord(data.metadata);
+  const envelopeMetadata = asRecord(data.__envelope_metadata);
+  const pageInfo = asRecord(data.page_info);
+  const candidates = [
+    data.total,
+    data._total,
+    data.total_count,
+    data.count,
+    data.file_count,
+    metadata._total,
+    metadata.total,
+    envelopeMetadata._total,
+    envelopeMetadata.total,
+    pageInfo.total,
+  ];
+  for (const candidate of candidates) {
+    const num = finiteNumber(candidate);
+    if (num !== undefined && Number.isSafeInteger(num) && num >= 0) return num;
+  }
+  return undefined;
+}
+
+function firstString(...values: unknown[]): string | undefined {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim()) return value.trim();
+  }
+  return undefined;
+}
+
+function requiredString(value: unknown, message: string): string {
+  const text = firstString(value);
+  if (!text) throw new Error(message);
+  return text;
+}
+
+function finiteNumber(value: unknown): number | undefined {
+  const num = typeof value === 'number' ? value : typeof value === 'string' && /^-?\d{1,12}$/.test(value) ? Number(value) : NaN;
+  return Number.isFinite(num) ? num : undefined;
+}
+
+function positiveNumber(value: unknown): number | undefined {
+  const num = finiteNumber(value);
+  return num !== undefined && num > 0 ? num : undefined;
+}
+
+function isFinished(value: Record<string, unknown>): boolean {
+  return value.finish === true || value.finish === 1 || value.finish === '1' || value.finish === 'true';
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}

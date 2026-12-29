@@ -1,0 +1,832 @@
+.dual-cloud-sync-status {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 8px;
+  background: var(--background-secondary);
+  font-size: var(--font-ui-small);
+}
+
+.dual-cloud-sync-status .dcs-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.dual-cloud-sync-status .dcs-badge {
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 0.85em;
+  background: var(--background-modifier-hover);
+  color: var(--text-muted);
+}
+
+.dual-cloud-sync-status .dcs-badge.is-ready {
+  background: var(--color-green);
+  color: var(--text-on-accent);
+}
+
+.dual-cloud-sync-status .dcs-badge.is-error {
+  background: var(--color-red);
+  color: var(--text-on-accent);
+}
+
+.dual-cloud-sync-log {
+  max-height: 300px;
+  overflow: auto;
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-smaller);
+  white-space: pre-wrap;
+  line-height: 1.5;
+}
+
+.dual-cloud-sync-setting-card {
+  padding: 12px 14px;
+  margin: 8px 0 16px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 8px;
+  background: var(--background-secondary);
+}
+
+.dual-cloud-sync-setting-card h3 {
+  margin: 0 0 6px;
+}
+
+.dual-cloud-sync-setting-card .setting-item {
+  border-top: none;
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+
+.dual-cloud-sync-hint {
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  line-height: 1.5;
+}
+
+.dcs-modal-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 10px 0;
+}
+
+.dcs-modal-row textarea {
+  flex: 1;
+  min-height: 72px;
+  resize: vertical;
+}
+
+.dcs-modal-error {
+  color: var(--text-error);
+}
+
+.dual-cloud-sync-pairing-code {
+  width: 100%;
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-smaller);
+  resize: vertical;
+}
+
+/* ── Nutstore-style four-step sync modals ───────────────────────────── */
+.modal.dcs-sync-modal-shell {
+  width: min(900px, 94vw);
+  max-width: min(900px, 94vw);
+  height: min(780px, 90vh);
+  max-height: min(780px, 90vh);
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.dcs-sync-modal {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow: hidden;
+}
+
+.dcs-sync-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 16px 22px 8px;
+  flex: none;
+}
+
+.dcs-sync-head-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.dcs-sync-head strong {
+  font-size: 19px;
+  font-weight: 600;
+}
+
+.dcs-sync-back {
+  padding: 4px 9px;
+  font-size: var(--font-ui-smaller);
+  white-space: nowrap;
+}
+
+.dcs-sync-x {
+  background: none;
+  border: none;
+  box-shadow: none;
+  font-size: 18px;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 2px 6px;
+}
+
+.dcs-sync-body {
+  flex: 1;
+  overflow: auto;
+  padding: 6px 22px 14px;
+}
+
+.dcs-sync-foot {
+  border-top: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+  padding: 11px 22px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex: none;
+}
+
+.dcs-sync-foot.dcs-sync-end {
+  justify-content: flex-end;
+}
+
+.dcs-sync-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.dcs-sync-checkbox {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+}
+
+.dcs-sync-hint {
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  line-height: 1.5;
+}
+
+.dcs-sync-confirm-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 24px;
+  margin-top: 14px;
+  min-height: 250px;
+}
+
+.dcs-sync-modes,
+.dcs-sync-rules {
+  min-width: 0;
+}
+
+.dcs-sync-rules {
+  border-left: 1px solid var(--background-modifier-border);
+  padding-left: 24px;
+}
+
+.dcs-sync-rule-title {
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+
+.dcs-sync-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 11px;
+  border-radius: 6px;
+  cursor: pointer;
+  margin-bottom: 4px;
+  font-size: var(--font-ui-small);
+}
+
+.dcs-sync-option:hover {
+  background: var(--background-modifier-hover);
+}
+
+.dcs-sync-option.is-selected {
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+}
+
+.dcs-sync-dot {
+  width: 15px;
+  height: 15px;
+  border: 1.5px solid var(--text-muted);
+  border-radius: 50%;
+  flex: none;
+  display: grid;
+  place-items: center;
+}
+
+.dcs-sync-option.is-selected .dcs-sync-dot {
+  border-color: var(--interactive-accent);
+}
+
+.dcs-sync-option.is-selected .dcs-sync-dot::after {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--interactive-accent);
+}
+
+.dcs-sync-rule-line {
+  padding: 8px 0;
+  border-top: 1px solid var(--background-modifier-border);
+  font-size: var(--font-ui-smaller);
+  line-height: 1.6;
+}
+
+.dcs-sync-rule-line:first-child {
+  border-top: none;
+}
+
+.dcs-sync-rule-line em {
+  font-style: normal;
+  color: var(--text-muted);
+}
+
+.dcs-sync-rule-warn {
+  color: var(--text-error);
+  font-size: var(--font-ui-smaller);
+  margin-top: 10px;
+  line-height: 1.55;
+}
+
+.dcs-sync-note {
+  border-top: 1px solid var(--background-modifier-border);
+  margin-top: 12px;
+  padding-top: 10px;
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  line-height: 1.6;
+}
+
+.dcs-sync-path {
+  font-size: 14px;
+  margin: 6px 0 16px;
+  word-break: break-all;
+}
+
+.dcs-sync-progress-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 13px;
+  margin-bottom: 8px;
+}
+
+.dcs-sync-progress-head b {
+  font-weight: 600;
+}
+
+.dcs-sync-track {
+  height: 8px;
+  border-radius: 999px;
+  background: var(--background-modifier-border);
+  overflow: hidden;
+}
+
+.dcs-sync-fill {
+  width: 0;
+  height: 100%;
+  background: var(--interactive-accent);
+  border-radius: 999px;
+  transition: width 0.15s linear;
+}
+
+.dcs-sync-progress-meta {
+  display: flex;
+  justify-content: space-between;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  margin: -2px 0 12px;
+}
+
+.dcs-sync-stats {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 12px;
+  margin: 16px 0;
+}
+
+.dcs-sync-stat {
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 8px;
+  padding: 12px 14px;
+}
+
+.dcs-sync-stat-num {
+  font-size: 26px;
+  font-weight: 600;
+  color: var(--text-muted);
+  line-height: 1.2;
+}
+
+.dcs-sync-stat-num.is-secondary {
+  color: var(--text-normal);
+}
+
+.dcs-sync-stat-label {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  margin-top: 4px;
+}
+
+.dcs-sync-task-tools {
+  display: flex;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.dcs-sync-task-tab {
+  border-radius: 6px;
+  padding: 5px 12px;
+  font-weight: 600;
+}
+
+.dcs-sync-task-tools input {
+  flex: 1;
+}
+
+.dcs-sync-table {
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.dcs-sync-thead,
+.dcs-sync-task-row {
+  display: grid;
+  grid-template-columns: 30px 110px minmax(0, 1fr) minmax(0, 1fr);
+  gap: 8px;
+  padding: 8px 11px;
+  font-size: var(--font-ui-smaller);
+  line-height: 1.5;
+}
+
+.dcs-sync-thead {
+  background: var(--background-secondary);
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.dcs-sync-task-list {
+  max-height: 360px;
+  overflow: auto;
+}
+
+.dcs-sync-task-row {
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.dcs-sync-task-row:nth-child(even) {
+  background: var(--background-secondary);
+}
+
+.dcs-sync-task-row.is-empty {
+  color: var(--text-muted);
+}
+
+.dcs-sync-check {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+  display: grid;
+  place-items: center;
+  font-size: 10px;
+  margin-top: 2px;
+}
+
+.dcs-sync-cell-path {
+  word-break: break-all;
+  font-family: var(--font-monospace);
+  font-size: 0.92em;
+}
+
+.dcs-sync-action {
+  font-weight: 600;
+}
+
+.dcs-sync-task-count {
+  text-align: right;
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  margin: 9px 0 0;
+}
+
+.dcs-sync-stream {
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 8px;
+  max-height: 340px;
+  overflow: auto;
+  margin-top: 16px;
+}
+
+.dcs-sync-stream-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 6px 11px;
+  border-bottom: 1px solid var(--background-modifier-border);
+  font-size: var(--font-ui-smaller);
+}
+
+.dcs-sync-stream-row:last-child {
+  border-bottom: none;
+}
+
+.dcs-sync-stream-action {
+  color: var(--interactive-accent);
+  font-weight: 600;
+  flex: none;
+}
+
+/* ── Quark QR login modal ───────────────────────────────────────────── */
+.dcs-qr-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 0;
+}
+
+.dcs-qr-image {
+  width: 220px;
+  height: 220px;
+  image-rendering: pixelated;
+  background: #fff;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 8px;
+  padding: 6px;
+}
+
+.dcs-qr-status {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.dcs-qr-status.is-success {
+  color: var(--color-green);
+}
+
+.dcs-qr-status.is-error {
+  color: var(--text-error);
+}
+
+.dcs-qr-actions {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.dcs-qr-url {
+  width: 100%;
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-smaller);
+  margin-top: 8px;
+}
+
+.dcs-modal-row.dcs-modal-row-cred {
+  flex-wrap: wrap;
+}
+
+.dcs-modal-field {
+  flex: 1 1 180px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.dcs-modal-label {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+}
+
+.dcs-sync-thead.dcs-remote-thead,
+.dcs-sync-task-row.dcs-remote-row {
+  grid-template-columns: 22px minmax(0, 1fr) 76px 104px auto;
+  align-items: center;
+}
+
+.dcs-remote-size {
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  text-align: right;
+}
+
+.dcs-remote-status {
+  font-size: var(--font-ui-smaller);
+}
+
+.dcs-remote-status.is-only-cloud {
+  color: var(--text-accent);
+}
+
+.dcs-remote-status.is-differs {
+  color: var(--text-warning);
+}
+
+.dcs-remote-status.is-in-sync {
+  color: var(--text-muted);
+}
+
+.dcs-remote-row button {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  margin-left: auto;
+}
+
+.dcs-remote-nav {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 8px 0 10px;
+}
+
+.dcs-remote-back {
+  flex: none;
+  padding: 4px 10px;
+  font-size: var(--font-ui-smaller);
+}
+
+.dcs-remote-back-action {
+  flex: none;
+  margin-left: auto;
+  padding: 4px 10px;
+  font-size: var(--font-ui-smaller);
+  color: var(--interactive-accent);
+}
+
+.dcs-remote-crumbs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+  min-width: 0;
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+}
+
+.dcs-remote-crumb {
+  background: none;
+  border: none;
+  box-shadow: none;
+  color: var(--text-accent);
+  padding: 2px 4px;
+  font-size: var(--font-ui-smaller);
+  cursor: pointer;
+}
+
+.dcs-remote-crumb:disabled {
+  color: var(--text-normal);
+  font-weight: 600;
+  opacity: 1;
+  cursor: default;
+}
+
+.dcs-remote-crumb-sep {
+  color: var(--text-muted);
+}
+
+.dcs-remote-tools {
+  align-items: center;
+}
+
+.dcs-remote-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  font-size: var(--font-ui-smaller);
+}
+
+.dcs-remote-checkbox input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--interactive-accent);
+}
+
+.dcs-remote-folder-nav,
+.dcs-remote-section-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.dcs-remote-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 12px 0 6px;
+  font-size: var(--font-ui-smaller);
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.dcs-remote-section-tools button,
+.dcs-remote-folder-nav button {
+  padding: 3px 9px;
+  font-size: var(--font-ui-smaller);
+}
+
+.dcs-remote-root {
+  color: var(--text-accent);
+}
+
+.dcs-remote-folders {
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 6px;
+  max-height: 240px;
+  overflow: auto;
+  margin-bottom: 12px;
+}
+
+.dcs-remote-folder-thead,
+.dcs-remote-folder-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 190px auto;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--background-modifier-border);
+  font-size: var(--font-ui-smaller);
+}
+
+.dcs-remote-folder-thead {
+  background: var(--background-secondary);
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.dcs-remote-folder-row:nth-child(odd) {
+  background: var(--background-secondary);
+}
+
+.dcs-remote-folder-row.dcs-remote-folder-up {
+  cursor: pointer;
+}
+
+.dcs-remote-folder-row.dcs-remote-folder-up:hover:not(.is-disabled) {
+  background: var(--background-modifier-hover);
+}
+
+.dcs-remote-folder-row.dcs-remote-folder-up.is-disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.dcs-remote-folder-label,
+.dcs-remote-folder-up-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.dcs-remote-folder-icon {
+  flex: 0 0 auto;
+  font-size: var(--font-ui-small);
+}
+
+.dcs-remote-folder-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.dcs-remote-folder-name:hover {
+  color: var(--text-accent);
+  text-decoration: underline;
+}
+
+.dcs-remote-folder-up-name .dcs-remote-folder-name {
+  font-weight: 600;
+}
+
+.dcs-remote-folder-desc {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+}
+
+.dcs-remote-folder-ops {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.dcs-remote-folder-row button {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  font-size: var(--font-ui-smaller);
+  white-space: nowrap;
+}
+
+.dcs-remote-folder-open {
+  border-color: var(--background-modifier-border);
+  color: var(--text-accent);
+}
+
+.dcs-remote-folder-empty {
+  padding: 8px 10px;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+}
+
+.dcs-remote-actions {
+  flex-wrap: wrap;
+  margin-top: 12px;
+}
+
+.dcs-remote-progress-line,
+.dcs-remote-progress-current {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  margin-top: 8px;
+  word-break: break-all;
+}
+
+.dcs-remote-progress-current {
+  margin-bottom: 12px;
+  color: var(--text-normal);
+}
+
+.dcs-action-provider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 10px 0 6px;
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+}
+
+.dcs-action-provider select {
+  flex: 1;
+  max-width: 280px;
+}
+
+.dcs-action-card {
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 8px;
+  padding: 12px 14px;
+  margin: 10px 0;
+  cursor: pointer;
+  background: var(--background-primary);
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.dcs-action-card:hover {
+  border-color: var(--interactive-accent);
+  background: var(--background-secondary);
+}
+
+.dcs-action-title {
+  font-size: var(--font-ui-medium);
+  font-weight: 600;
+  color: var(--text-normal);
+  margin-bottom: 4px;
+}
+
+.dcs-action-desc {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  line-height: 1.55;
+}

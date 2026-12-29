@@ -1,0 +1,17 @@
+# Dependencies
+node_modules/
+
+# WorkBuddy local project data (logs, session notes)
+.workbuddy/
+
+# Obsidian plugin runtime state — contains OAuth tokens and cookies, never commit
+data.json
+
+# Intermediate bundle emitted at repo root by scripts/build.mjs
+# The release bundle under dist/dual-cloud-sync/ is committed instead.
+/main.js
+
+# OS and editor artifacts
+.DS_Store
+Thumbs.db
+*.tmp

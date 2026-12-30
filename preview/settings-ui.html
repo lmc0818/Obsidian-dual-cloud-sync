@@ -61,6 +61,12 @@ button.cta{background:var(--accent);color:var(--accent-text);border-color:var(--
 .dcs-modal-field label{font-size:11px;color:var(--muted)}
 .toast{position:fixed;right:24px;bottom:24px;background:var(--card);color:var(--text);border:1px solid var(--border);border-left:3px solid var(--accent);border-radius:6px;padding:10px 14px;font-size:12px;display:none;z-index:30;max-width:420px}
 .toast.show{display:block}
+.sync-progress-toast{position:fixed;right:24px;bottom:70px;background:var(--card);color:var(--text);border:1px solid var(--border);border-left:3px solid var(--accent);border-radius:6px;padding:10px 14px;font-size:12px;display:none;z-index:29;max-width:420px;min-width:260px;cursor:pointer}
+.sync-progress-toast.show{display:block}
+.sync-progress-toast:hover{border-color:var(--accent)}
+.sync-progress-toast-text{display:block;overflow-wrap:anywhere}
+.sync-progress-toast-track{height:4px;margin-top:7px;border-radius:2px;background:var(--border);overflow:hidden}
+.sync-progress-toast-fill{height:100%;background:var(--accent);transition:width 160ms ease}
 .provider-pick{display:flex;align-items:center;gap:10px;margin:10px 0 6px;font-size:12px;color:var(--muted)}
 .provider-pick select{flex:1;max-width:280px;background:var(--input);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:5px 9px;font:inherit;font-size:12px}
 .action-card{border:1px solid var(--border);border-radius:8px;padding:12px 14px;margin:10px 0;cursor:pointer;background:var(--card)}
@@ -347,6 +353,10 @@ button.cta{background:var(--accent);color:var(--accent-text);border-color:var(--
   </div>
 </div>
 <div class="toast" id="toast"></div>
+<div class="sync-progress-toast" id="sync-progress-toast" title="点击查看同步进度" onclick="openRunningFromToast()">
+  <span class="sync-progress-toast-text" id="sync-progress-text">等待确认同步…</span>
+  <div class="sync-progress-toast-track"><div class="sync-progress-toast-fill" id="sync-progress-fill" style="width:0%"></div></div>
+</div>
 
 <script>
 let provider='baidu', logs=[], toastTimer;
@@ -365,7 +375,18 @@ function switchProvider(){
   append('info','已切换云盘后端；两套后端的同步基线彼此隔离');
 }
 function append(level,msg){logs.unshift('['+now()+'] ['+provider+'/'+level+'] '+msg);if(logs.length>100)logs.pop();}
+function openRunningFromToast(){
+  if(syncTimer) document.getElementById('sync-running-modal').classList.add('open');
+}
+function showProgressToast(pct,path){
+  const el=document.getElementById('sync-progress-toast');
+  document.getElementById('sync-progress-text').textContent=`同步中 ${pct}% · ${path}（点击查看同步进度）`;
+  document.getElementById('sync-progress-fill').style.width=pct+'%';
+  el.classList.add('show');
+}
+function hideProgressToast(){document.getElementById('sync-progress-toast').classList.remove('show');}
 function openCloudActionModal(){
+  if(syncTimer){document.getElementById('sync-running-modal').classList.add('open');return;}
   document.getElementById('cloud-action-provider').value=provider;
   document.getElementById('cloud-action-status').textContent=
     '同步方式：'+document.getElementById('default-sync-mode').selectedOptions[0].textContent+
@@ -440,9 +461,11 @@ function startSyncRunning(){
   document.getElementById('sync-running-modal').classList.add('open');
   let pct=0,index=0;
   const paint=()=>{
+    const path=TASK_PATHS[index%TASK_PATHS.length];
     document.getElementById('running-pct').textContent=pct+'%';
     document.getElementById('running-fill').style.width=pct+'%';
-    document.getElementById('running-path').textContent=TASK_PATHS[index%TASK_PATHS.length];
+    document.getElementById('running-path').textContent=path;
+    showProgressToast(pct,path);
   };
   paint();
   clearInterval(syncTimer);
@@ -453,7 +476,7 @@ function startSyncRunning(){
     line.innerHTML=`<span class="stream-ico">⊞</span><span>创建多级目录</span><span>${TASK_PATHS[index%TASK_PATHS.length]}</span>`;
     document.getElementById('running-stream').appendChild(line);
     index+=1;paint();
-    if(pct>=100){clearInterval(syncTimer);syncTimer=null;setTimeout(()=>{closeModal('sync-running-modal');finishPreviewSync();},600);}
+    if(pct>=100){clearInterval(syncTimer);syncTimer=null;hideProgressToast();setTimeout(()=>{closeModal('sync-running-modal');finishPreviewSync();},600);}
   },180);
 }
 function finishPreviewSync(){
@@ -466,6 +489,7 @@ function finishPreviewSync(){
 }
 function stopSync(which){
   if(syncTimer){clearInterval(syncTimer);syncTimer=null;}
+  hideProgressToast();
   closeModal('sync-'+which+'-modal');
   append('warn','用户停止了本次同步');
   toast('同步已停止');

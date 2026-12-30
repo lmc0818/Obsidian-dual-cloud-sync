@@ -838,3 +838,38 @@
   color: var(--text-muted);
   line-height: 1.55;
 }
+
+/* Bottom-right clickable sync progress toast (Nutstore-style). */
+.dcs-progress-notice {
+  min-width: 260px;
+  max-width: 420px;
+}
+
+.dcs-progress-notice-body {
+  cursor: pointer;
+}
+
+.dcs-progress-notice-body:hover .dcs-progress-notice-text {
+  color: var(--interactive-accent);
+}
+
+.dcs-progress-notice-text {
+  display: block;
+  font-size: var(--font-ui-smaller);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.dcs-progress-notice-track {
+  height: 4px;
+  margin-top: 7px;
+  border-radius: 2px;
+  background: var(--background-modifier-border);
+  overflow: hidden;
+}
+
+.dcs-progress-notice-fill {
+  height: 100%;
+  background: var(--interactive-accent);
+  transition: width 160ms ease;
+}

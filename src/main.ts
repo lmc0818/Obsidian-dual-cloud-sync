@@ -32,11 +32,14 @@ import {
   type RemoteListCache,
 } from './remote-list-cache.ts';
 import { openExternalUrl } from './open-external.ts';
+import { SyncProgressNotice } from './progress-notice.ts';
+import { resolveRibbonAction } from './progress-notice-core.ts';
 import { DualCloudSyncSettingTab } from './settings.ts';
 import {
   executeSync,
   prepareSync,
   runSync,
+  type SyncHooks,
   type VaultIO,
 } from './sync-engine.ts';
 import { runInteractiveSync, type InteractiveSyncSession } from './sync-modals.ts';
@@ -187,6 +190,7 @@ export default class DualCloudSyncPlugin extends Plugin {
   private qrSession: QuarkQrSession | null = null;
   private qrLogin: QuarkQrLogin | null = null;
   private activeSyncSession: InteractiveSyncSession | null = null;
+  private ribbonIcon: HTMLElement | null = null;
   private remoteListCache: RemoteListCache<RemoteListEntry[]> | null = null;
   private loadingRemoteList = false;
 
@@ -200,14 +204,14 @@ export default class DualCloudSyncPlugin extends Plugin {
     }
 
     const triggerManualSync = () => { void this.syncNow(true); };
-    const openCloudActions = () => this.openCloudActionModal();
+    const openCloudRibbon = () => this.openCloudRibbon();
 
-    this.addRibbonIcon('cloud', 'Dual Cloud Sync：选择同步或查看远端清单', openCloudActions);
+    this.ribbonIcon = this.addRibbonIcon('cloud', 'Dual Cloud Sync：选择同步或查看远端清单', openCloudRibbon);
 
     this.addCommand({
       id: 'cloud-actions',
       name: '选择同步或查看远端清单',
-      callback: openCloudActions,
+      callback: openCloudRibbon,
     });
     this.addCommand({
       id: 'sync-now',
@@ -563,6 +567,8 @@ export default class DualCloudSyncPlugin extends Plugin {
       ? `${this.settings.baidu.remoteBasePath || '/'}`
       : `${this.settings.quark.remoteDirName || 'Obsidian Dual Sync'}/`;
 
+    const progressNotice = new SyncProgressNotice(() => this.openCloudRibbon());
+    progressNotice.show('等待确认同步…');
     try {
       await runInteractiveSync({
         app: this.app,
@@ -570,21 +576,44 @@ export default class DualCloudSyncPlugin extends Plugin {
         defaultMode: this.settings.syncMode,
         onBack: () => this.openCloudActionModal(),
         prepare: (hooks, mode) => {
+          const tracked: SyncHooks = {
+            shouldCancel: hooks.shouldCancel,
+            onPlan: hooks.onPlan,
+            onScan: (progress) => {
+              hooks.onScan?.(progress);
+              progressNotice.updateScan(progress);
+            },
+            onApply: (progress) => {
+              hooks.onApply?.(progress);
+              progressNotice.updateApply(progress);
+            },
+          };
           const task = this.syncChain.then(async () => {
             const provider = this.createProvider(providerId);
             await provider.ensureRoot();
             return prepareSync({
               ...this.engineBase(providerId, mode, provider),
-              ...hooks,
+              ...tracked,
             });
           });
           this.syncChain = task.then(() => undefined, () => undefined);
           return task;
         },
         execute: async (prepared, hooks) => {
+          const tracked: SyncHooks = {
+            shouldCancel: hooks.shouldCancel,
+            onScan: (progress) => {
+              hooks.onScan?.(progress);
+              progressNotice.updateScan(progress);
+            },
+            onApply: (progress) => {
+              hooks.onApply?.(progress);
+              progressNotice.updateApply(progress);
+            },
+          };
           this.applyingRemote = true;
           try {
-            return await executeSync(prepared, hooks);
+            return await executeSync(prepared, tracked);
           } finally {
             this.applyingRemote = false;
           }
@@ -611,9 +640,14 @@ export default class DualCloudSyncPlugin extends Plugin {
           new Notice('已停止同步，未提交本次同步基线');
           await this.saveSettings();
         },
-      }, (session) => { this.activeSyncSession = session; });
+      }, (session) => {
+        this.activeSyncSession = session;
+        this.updateRibbonTooltip(true);
+      });
     } finally {
+      progressNotice.hide();
       this.activeSyncSession = null;
+      this.updateRibbonTooltip(false);
     }
   }
 
@@ -643,6 +677,27 @@ export default class DualCloudSyncPlugin extends Plugin {
 
   showLogModal(): void {
     new SyncLogModal(this.app, [...this.settings.logs].reverse()).open();
+  }
+
+  /**
+   * Ribbon click entry: during an active sync, reopen the ongoing progress modal;
+   * once sync finishes, show the chooser (sync vs. remote file list).
+   */
+  openCloudRibbon(): void {
+    const session = this.activeSyncSession;
+    if (resolveRibbonAction(session?.isActive() ?? false) === 'reveal-sync' && session?.reveal()) {
+      return;
+    }
+    this.openCloudActionModal();
+  }
+
+  private updateRibbonTooltip(syncActive: boolean): void {
+    this.ribbonIcon?.setAttribute(
+      'aria-label',
+      syncActive
+        ? 'Dual Cloud Sync：查看正在同步的进度'
+        : 'Dual Cloud Sync：选择同步或查看远端清单',
+    );
   }
 
   /** Ribbon click entry: pick sync or remote file list instead of starting sync directly. */

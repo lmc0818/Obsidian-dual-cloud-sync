@@ -1,7 +1,7 @@
 {
   "id": "dual-cloud-sync",
   "name": "Dual Cloud Sync",
-  "version": "0.4.12",
+  "version": "0.4.13",
   "minAppVersion": "1.11.4",
   "description": "可选百度网盘或夸克网盘的 Obsidian 同步，云端保持真实目录与文件，支持完整镜像与云端清单批量按需下载（多文件夹 / 多文件）。",
   "author": "Dual Cloud Sync",

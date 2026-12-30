@@ -14,6 +14,7 @@ const PCS_UPLOAD = 'https://pcs.baidu.com/rest/2.0/pcs/superfile2';
 const CHUNK_SIZE = 4 * 1024 * 1024;
 const REFRESH_MARGIN_MS = 5 * 60 * 1000;
 const DOWNLOAD_USER_AGENT = 'pan.baidu.com';
+const LIST_CONCURRENCY = 4;
 
 interface BaiduFileItem {
   fs_id: number;
@@ -32,6 +33,8 @@ export interface BaiduClientOptions {
   tokenExpiresAt: number;
   remoteBasePath: string;
   onTokenRefreshed?: (tokens: { accessToken: string; refreshToken: string; expiresAt: number }) => Promise<void>;
+  /** Progress callback during recursive directory listing. */
+  onListProgress?: (files: number, directories: number) => void;
 }
 
 export class BaiduCloudProvider implements CloudProvider {
@@ -99,56 +102,83 @@ export class BaiduCloudProvider implements CloudProvider {
 
   async listAll(): Promise<CloudObject[]> {
     const token = await this.ensureFreshToken();
-    const directories: Array<{ path: string; prefix: string }> = [{ path: this.root, prefix: '' }];
+    const pending: Array<{ path: string; prefix: string }> = [{ path: this.root, prefix: '' }];
     const visited = new Set<string>();
     const result: CloudObject[] = [];
-    for (let cursor = 0; cursor < directories.length; cursor += 1) {
-      const { path: directory, prefix } = directories[cursor];
-      if (visited.has(directory)) continue;
-      visited.add(directory);
-      let start = 0;
-      const seenPages = new Set<string>();
-      while (true) {
-        const url = `${PAN_API}/file?method=list&dir=${encodeURIComponent(directory)}`
-          + `&start=${start}&limit=1000&web=1&access_token=${encodeURIComponent(token)}`;
-        const data = this.readJson(await this.get(url));
-        if (data.errno === -9 && directory === this.root && start === 0) return [];
-        if (data.errno !== 0 || !Array.isArray(data.list)) {
-          throw this.authOrError(data.errno, `百度目录列举失败：${directory}`);
+    let scanned = 0;
+    let cursor = 0;
+    while (cursor < pending.length) {
+      const end = Math.min(cursor + LIST_CONCURRENCY, pending.length);
+      const slice = pending.slice(cursor, end);
+      cursor = end;
+      const batch = slice.filter((dir) => {
+        if (visited.has(dir.path)) return false;
+        visited.add(dir.path);
+        return true;
+      });
+      if (batch.length === 0) continue;
+      const pages = await Promise.all(batch.map((dir) => this.listDirectoryOnce(dir, token)));
+      for (const page of pages) {
+        result.push(...page.objects);
+        for (const subdir of page.subdirs) {
+          if (!visited.has(subdir.path)) pending.push(subdir);
         }
-        const items = data.list as BaiduFileItem[];
-        const signature = JSON.stringify(items.map((item) => item.path));
-        if (items.length > 0 && seenPages.has(signature)) {
-          throw new Error('百度分页返回重复内容，已暂停同步以防误判删除');
-        }
-        seenPages.add(signature);
-        for (const item of items) {
-          if (!item || typeof item.path !== 'string' || !item.path.startsWith(`${directory}/`)) {
-            throw new Error('百度目录返回越界路径，已暂停同步');
-          }
-          const rest = item.path.slice(directory.length + 1);
-          if (!rest || (Number(item.isdir) !== 1 && rest.includes('/'))) {
-            throw new Error('百度目录返回非法条目，已暂停同步');
-          }
-          const relative = prefix ? `${prefix}/${rest}` : rest;
-          if (Number(item.isdir) === 1) {
-            if (!visited.has(item.path)) directories.push({ path: item.path, prefix: relative });
-          } else {
-            result.push({
-              path: relative,
-              size: Number(item.size ?? 0),
-              updatedAt: typeof item.server_mtime === 'number' ? item.server_mtime * 1000 : undefined,
-              hash: typeof item.md5 === 'string' && /^[a-f\d]{32}$/i.test(item.md5)
-                ? item.md5.toLowerCase() : undefined,
-            });
-          }
-        }
-        if (data.has_more !== 1 && items.length < 1000) break;
-        if (items.length === 0) throw new Error('百度分页缺少内容，已暂停同步');
-        start += items.length;
       }
+      scanned += batch.length;
+      this.options.onListProgress?.(result.length, scanned);
     }
     return result;
+  }
+
+  private async listDirectoryOnce(
+    directory: { path: string; prefix: string },
+    token: string,
+  ): Promise<{ objects: CloudObject[]; subdirs: Array<{ path: string; prefix: string }> }> {
+    const { path: dirPath, prefix } = directory;
+    const objects: CloudObject[] = [];
+    const subdirs: Array<{ path: string; prefix: string }> = [];
+    let start = 0;
+    const seenPages = new Set<string>();
+    while (true) {
+      const url = `${PAN_API}/file?method=list&dir=${encodeURIComponent(dirPath)}`
+        + `&start=${start}&limit=1000&web=1&access_token=${encodeURIComponent(token)}`;
+      const data = this.readJson(await this.get(url));
+      if (data.errno === -9 && dirPath === this.root && start === 0) return { objects, subdirs };
+      if (data.errno !== 0 || !Array.isArray(data.list)) {
+        throw this.authOrError(data.errno, `百度目录列举失败：${dirPath}`);
+      }
+      const items = data.list as BaiduFileItem[];
+      const signature = JSON.stringify(items.map((item) => item.path));
+      if (items.length > 0 && seenPages.has(signature)) {
+        throw new Error('百度分页返回重复内容，已暂停同步以防误判删除');
+      }
+      seenPages.add(signature);
+      for (const item of items) {
+        if (!item || typeof item.path !== 'string' || !item.path.startsWith(`${dirPath}/`)) {
+          throw new Error('百度目录返回越界路径，已暂停同步');
+        }
+        const rest = item.path.slice(dirPath.length + 1);
+        if (!rest || (Number(item.isdir) !== 1 && rest.includes('/'))) {
+          throw new Error('百度目录返回非法条目，已暂停同步');
+        }
+        const relative = prefix ? `${prefix}/${rest}` : rest;
+        if (Number(item.isdir) === 1) {
+          subdirs.push({ path: item.path, prefix: relative });
+        } else {
+          objects.push({
+            path: relative,
+            size: Number(item.size ?? 0),
+            updatedAt: typeof item.server_mtime === 'number' ? item.server_mtime * 1000 : undefined,
+            hash: typeof item.md5 === 'string' && /^[a-f\d]{32}$/i.test(item.md5)
+              ? item.md5.toLowerCase() : undefined,
+          });
+        }
+      }
+      if (data.has_more !== 1 && items.length < 1000) break;
+      if (items.length === 0) throw new Error('百度分页缺少内容，已暂停同步');
+      start += items.length;
+    }
+    return { objects, subdirs };
   }
 
   async read(relativePath: string): Promise<Uint8Array> {

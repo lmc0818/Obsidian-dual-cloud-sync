@@ -8,20 +8,29 @@ import { exchangeBaiduCode } from './baidu/auth.ts';
 import { BaiduCloudProvider } from './baidu/client.ts';
 import { CloudActionModal } from './cloud-action-modal.ts';
 import { exportPairingCode, importPairingCode, type ShareableConfig } from './config-share.ts';
-import { md5Hex, sha256Hex } from './hash.ts';
-import { isSyncablePath, pathKey } from './paths.ts';
+import { sha256Hex } from './hash.ts';
+import { isSyncablePath } from './paths.ts';
 import { ObsidianHttpRequester } from './obsidian-http.ts';
 import { normalizeQuarkCookie, QuarkQrLogin, type QuarkQrPollResult, type QuarkQrSession } from './quark/login.ts';
 import { QuarkCloudProvider } from './quark/client.ts';
 import { createQrDataUrl } from './qr-image.ts';
 import {
+  buildLocalFileIndex,
   buildRemoteList,
   downloadSelectedRemoteFiles,
   downloadSingleRemoteFile,
   RemoteListModal,
   type BatchDownloadItem,
+  type LocalFileStat,
+  type RemoteListEntry,
   type RemoteListLocalFile,
 } from './remote-list.ts';
+import {
+  freshRemoteListCache,
+  LOCAL_INDEX_HASH_BUDGET_BYTES,
+  makeRemoteListCacheKey,
+  type RemoteListCache,
+} from './remote-list-cache.ts';
 import { openExternalUrl } from './open-external.ts';
 import { DualCloudSyncSettingTab } from './settings.ts';
 import {
@@ -178,6 +187,8 @@ export default class DualCloudSyncPlugin extends Plugin {
   private qrSession: QuarkQrSession | null = null;
   private qrLogin: QuarkQrLogin | null = null;
   private activeSyncSession: InteractiveSyncSession | null = null;
+  private remoteListCache: RemoteListCache<RemoteListEntry[]> | null = null;
+  private loadingRemoteList = false;
 
   async onload(): Promise<void> {
     await this.loadSettings();
@@ -340,6 +351,7 @@ export default class DualCloudSyncPlugin extends Plugin {
         onTokenRefreshed: async (refreshed) => {
           await this.credentials.setBaiduTokens(refreshed);
         },
+        onListProgress,
       });
     }
     const cookie = this.credentials.getQuarkCookie();
@@ -535,6 +547,7 @@ export default class DualCloudSyncPlugin extends Plugin {
     mode: SyncMode,
     manual: boolean,
   ): void {
+    this.invalidateRemoteListCache();
     const message = `同步完成（${getSyncModeDefinition(mode).label}）：上传 ${summary.uploaded}`
       + `，下载 ${summary.downloaded}，删除 ${summary.deleted}`
       + `，冲突副本 ${summary.conflicts.length}`
@@ -658,10 +671,24 @@ export default class DualCloudSyncPlugin extends Plugin {
     }).open();
   }
 
+  /** Invalidate the cached browse-only listing when sync or download changes remote/local state. */
+  private invalidateRemoteListCache(): void {
+    this.remoteListCache = null;
+  }
+
+  private remoteListCacheKey(providerId: ProviderId): string {
+    const root = providerId === 'baidu'
+      ? this.settings.baidu.remoteBasePath
+      : this.settings.quark.remoteDirName;
+    const credential = providerId === 'baidu'
+      ? (this.credentials.getBaiduTokens()?.accessToken ?? '')
+      : this.credentials.getQuarkCookie();
+    return makeRemoteListCacheKey(providerId, root, credential);
+  }
+
   /**
-   * Build a lightweight local index for the cloud listing. Only files whose contents
-   * could actually differ from the cloud copy are read and hashed; unchanged baseline
-   * files need only their stat() data, so large vaults open the listing instantly.
+   * Build a lightweight local index for the cloud listing. Only candidate files whose contents
+   * could differ from the cloud copy are read and hashed, bounded by a fixed byte budget.
    */
   private async collectLocalFileIndex(
     remote: readonly CloudObject[],
@@ -670,127 +697,135 @@ export default class DualCloudSyncPlugin extends Plugin {
   ): Promise<RemoteListLocalFile[]> {
     const io = this.createVaultIO();
     const entries = await io.listFiles();
-    const remoteByKey = new Map(remote.map((object) => [pathKey(object.path), object]));
-    const result: RemoteListLocalFile[] = [];
+    const stats: LocalFileStat[] = [];
     for (const file of entries) {
       if (!isSyncablePath(file.path, file.size, io.configDir, this.settings.excludePatterns, this.settings.maxFileBytes)) continue;
-      const key = pathKey(file.path);
-      const object = remoteByKey.get(key);
-      const base = baseline[key];
-      const modifiedSinceSync = lastSyncedAt !== null
-        && file.mtime !== undefined && file.mtime > lastSyncedAt;
-      const needsHash = !!object
-        && file.size === object.size
-        && (!base || base.size !== file.size || modifiedSinceSync);
-      if (!needsHash) {
-        result.push({ path: file.path, size: file.size });
-        continue;
-      }
-      try {
-        const bytes = await io.read(file.path);
-        result.push({
-          path: file.path,
-          hash: await sha256Hex(bytes),
-          md5: md5Hex(bytes),
-          size: bytes.byteLength,
-        });
-      } catch {
-        result.push({ path: file.path, size: file.size });
-      }
+      stats.push({ path: file.path, size: file.size, mtime: file.mtime });
     }
-    return result;
+    return buildLocalFileIndex(stats, remote, baseline, lastSyncedAt, {
+      maxHashBytes: LOCAL_INDEX_HASH_BUDGET_BYTES,
+      read: (path) => io.read(path),
+    });
   }
 
   /** Show cloud file names only; download individual file contents on demand. */
   async showRemoteListModal(): Promise<void> {
     const providerId = this.settings.provider;
     const state = this.settings.states[providerId];
-    const loading = new Notice('正在读取云端文件清单…', 0);
-    const updateLoading = (text: string) => {
-      try { loading.setMessage(text); } catch { /* ignore */ }
-    };
-    const dismissLoading = () => {
-      try { loading.hide(); } catch { /* ignore */ }
-    };
+    const cacheKey = this.remoteListCacheKey(providerId);
+    const cached = freshRemoteListCache(this.remoteListCache, cacheKey);
+    let progressSink: ((files: number, directories: number) => void) | undefined;
+    let provider: CloudProvider;
     try {
-      const provider = this.createProvider(providerId, (files, directories) => {
-        updateLoading(`正在读取云端文件清单… 已扫描 ${files} 个文件 / ${directories} 个目录`);
+      provider = this.createProvider(providerId, (files, directories) => {
+        progressSink?.(files, directories);
       });
-      await provider.ensureRoot();
-      updateLoading('正在读取云端文件清单… 正在扫描云端目录');
-      const remote = await provider.listAll();
-      updateLoading(`正在比对本地文件… 云端 ${remote.length} 个文件`);
-      const local = await this.collectLocalFileIndex(remote, state.snapshots, state.lastSyncedAt);
-      const entries = buildRemoteList(
-        remote, local, state.snapshots, this.app.vault.configDir, this.settings.excludePatterns,
-      );
-      dismissLoading();
-      new RemoteListModal({
-        app: this.app,
-        entries,
-        onDownload: async (path) => {
-          this.applyingRemote = true;
+    } catch (error) {
+      new Notice(`读取云端清单失败：${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
+
+    let modal: RemoteListModal | undefined;
+    const load = async (): Promise<void> => {
+      const view = modal;
+      if (!view || this.loadingRemoteList) return;
+      this.loadingRemoteList = true;
+      progressSink = (files, directories) => {
+        view.setLoadingText(`正在读取云端文件清单… 已扫描 ${files} 个文件 / ${directories} 个目录`);
+      };
+      view.setLoading(true, '正在读取云端文件清单…');
+      try {
+        await provider.ensureRoot();
+        view.setLoadingText('正在读取云端文件清单… 正在扫描云端目录');
+        const remote = await provider.listAll({ tolerant: true });
+        view.setLoadingText(`正在比对本地文件… 云端 ${remote.length} 个文件`);
+        const local = await this.collectLocalFileIndex(remote, state.snapshots, state.lastSyncedAt);
+        const entries = buildRemoteList(
+          remote, local, state.snapshots, this.app.vault.configDir, this.settings.excludePatterns,
+        );
+        const at = Date.now();
+        this.remoteListCache = { key: cacheKey, at, value: entries };
+        view.setEntries(entries, `清单缓存 ${new Date(at).toLocaleTimeString()}，点「↻ 刷新清单」获取最新`);
+      } catch (error) {
+        const text = error instanceof Error ? error.message : String(error);
+        view.setLoadError(text);
+        new Notice(`读取云端清单失败：${text}`);
+      } finally {
+        this.loadingRemoteList = false;
+        progressSink = undefined;
+      }
+    };
+
+    modal = new RemoteListModal({
+      app: this.app,
+      entries: cached?.value ?? [],
+      loading: !cached,
+      cacheLabel: cached ? `清单缓存 ${new Date(cached.at).toLocaleTimeString()}，点「↻ 刷新清单」获取最新` : undefined,
+      onRefresh: () => { void load(); },
+      onDownload: async (path) => {
+        this.applyingRemote = true;
+        try {
+          const io = this.createVaultIO();
+          let currentHash: string | null = null;
           try {
-            const io = this.createVaultIO();
+            currentHash = await sha256Hex(await io.read(path));
+          } catch {
+            currentHash = null;
+          }
+          const result = await downloadSingleRemoteFile({
+            provider,
+            io,
+            state,
+            path,
+            configDir: this.app.vault.configDir,
+            excludePatterns: this.settings.excludePatterns,
+            localHash: currentHash,
+          });
+          this.invalidateRemoteListCache();
+          return result;
+        } finally {
+          this.applyingRemote = false;
+        }
+      },
+      onDownloadBatch: async (items, hooks) => {
+        this.applyingRemote = true;
+        try {
+          const io = this.createVaultIO();
+          const preciseItems: BatchDownloadItem[] = [];
+          for (const item of items) {
+            if (item.inSync) {
+              preciseItems.push(item);
+              continue;
+            }
             let currentHash: string | null = null;
             try {
-              currentHash = await sha256Hex(await io.read(path));
+              currentHash = await sha256Hex(await io.read(item.path));
             } catch {
               currentHash = null;
             }
-            return await downloadSingleRemoteFile({
-              provider,
-              io,
-              state,
-              path,
-              configDir: this.app.vault.configDir,
-              excludePatterns: this.settings.excludePatterns,
-              localHash: currentHash,
-            });
-          } finally {
-            this.applyingRemote = false;
+            preciseItems.push({ ...item, localHash: currentHash });
           }
-        },
-        onDownloadBatch: async (items, hooks) => {
-          this.applyingRemote = true;
-          try {
-            const io = this.createVaultIO();
-            const preciseItems: BatchDownloadItem[] = [];
-            for (const item of items) {
-              if (item.inSync) {
-                preciseItems.push(item);
-                continue;
-              }
-              let currentHash: string | null = null;
-              try {
-                currentHash = await sha256Hex(await io.read(item.path));
-              } catch {
-                currentHash = null;
-              }
-              preciseItems.push({ ...item, localHash: currentHash });
-            }
-            return await downloadSelectedRemoteFiles({
-              provider,
-              io,
-              state,
-              items: preciseItems,
-              configDir: this.app.vault.configDir,
-              excludePatterns: this.settings.excludePatterns,
-              shouldCancel: hooks.shouldCancel,
-              onProgress: hooks.onProgress,
-            });
-          } finally {
-            this.applyingRemote = false;
-          }
-        },
-        onChanged: async () => { await this.saveSettings(); },
-        onBackToAction: () => this.openCloudActionModal(),
-      }).open();
-    } catch (error) {
-      dismissLoading();
-      const text = error instanceof Error ? error.message : String(error);
-      new Notice(`读取云端清单失败：${text}`);
-    }
+          const summary = await downloadSelectedRemoteFiles({
+            provider,
+            io,
+            state,
+            items: preciseItems,
+            configDir: this.app.vault.configDir,
+            excludePatterns: this.settings.excludePatterns,
+            shouldCancel: hooks.shouldCancel,
+            onProgress: hooks.onProgress,
+          });
+          this.invalidateRemoteListCache();
+          return summary;
+        } finally {
+          this.applyingRemote = false;
+        }
+      },
+      onChanged: async () => { await this.saveSettings(); },
+      onBackToAction: () => this.openCloudActionModal(),
+    });
+    modal.open();
+    if (!cached) await load();
   }
 
   private createVaultIO(): VaultIO {

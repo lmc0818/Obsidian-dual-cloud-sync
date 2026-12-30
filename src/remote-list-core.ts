@@ -1,4 +1,4 @@
-import { sha256Hex } from './hash.ts';
+import { md5Hex, sha256Hex } from './hash.ts';
 import { conflictCopyPath, isSyncablePath, pathKey, validateVaultPath } from './paths.ts';
 import type { VaultIO } from './sync-engine.ts';
 import type { CloudObject, ProviderSyncState } from './types.ts';
@@ -138,6 +138,63 @@ export function buildRemoteList(
     });
   }
   return entries.sort((a, b) => a.path.localeCompare(b.path, 'zh-CN'));
+}
+
+export interface LocalFileStat {
+  path: string;
+  size: number;
+  mtime?: number;
+}
+
+export interface LocalIndexOptions {
+  /** Stop hashing once the cumulative read budget is reached; remaining files fall back to stat-only. */
+  maxHashBytes?: number;
+  read: (path: string) => Promise<Uint8Array>;
+}
+
+/**
+ * Build a lightweight local index for the remote listing. Only files that match a cloud path by size
+ * and could actually differ from the baseline are read and hashed; everything else uses stat() only.
+ */
+export async function buildLocalFileIndex(
+  files: readonly LocalFileStat[],
+  remote: readonly CloudObject[],
+  baseline: Record<string, ProviderSyncState['snapshots'][string]>,
+  lastSyncedAt: number | null,
+  options: LocalIndexOptions,
+): Promise<RemoteListLocalFile[]> {
+  const maxHashBytes = options.maxHashBytes ?? 128 * 1024 * 1024;
+  const remoteByKey = new Map(remote.map((object) => [pathKey(object.path), object]));
+  const result: RemoteListLocalFile[] = [];
+  let hashedBytes = 0;
+  for (const file of files) {
+    const key = pathKey(file.path);
+    const object = remoteByKey.get(key);
+    const base = baseline[key];
+    const modifiedSinceSync = lastSyncedAt !== null
+      && file.mtime !== undefined && file.mtime > lastSyncedAt;
+    const needsHash = !!object
+      && file.size === object.size
+      && (!base || base.size !== file.size || modifiedSinceSync)
+      && hashedBytes + file.size <= maxHashBytes;
+    if (!needsHash) {
+      result.push({ path: file.path, size: file.size });
+      continue;
+    }
+    try {
+      const bytes = await options.read(file.path);
+      hashedBytes += bytes.byteLength;
+      result.push({
+        path: file.path,
+        hash: await sha256Hex(bytes),
+        md5: md5Hex(bytes),
+        size: bytes.byteLength,
+      });
+    } catch {
+      result.push({ path: file.path, size: file.size });
+    }
+  }
+  return result;
 }
 
 /** Download one cloud file on demand, never silently overwriting a differing local file. */

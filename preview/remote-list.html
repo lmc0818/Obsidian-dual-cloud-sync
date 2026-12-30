@@ -40,6 +40,7 @@ input[type="text"]:focus{border-color:var(--accent)}
 .modal-body{padding:14px 20px 18px}
 .hint{color:var(--muted);font-size:12px;line-height:1.6;margin:0 0 12px}
 .tools{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+.tools .refresh-btn{flex:none;padding:4px 10px;color:var(--accent);white-space:nowrap}
 .checkbox{display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;white-space:nowrap}
 .checkbox input[type="checkbox"]{width:15px;height:15px;margin:0;accent-color:var(--accent)}
 .section-head{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin:6px 0 6px;font-size:12px;font-weight:600;color:var(--muted)}
@@ -255,6 +256,10 @@ function render(){
   body.appendChild(hint);
 
   const tools=document.createElement('div'); tools.className='tools';
+  const refresh=document.createElement('button'); refresh.className='refresh-btn'; refresh.textContent='↻ 刷新清单';
+  refresh.title='重新扫描云端目录并更新本地比对状态（3 分钟内重复打开使用缓存秒开）';
+  refresh.onclick=()=>{ hint.textContent='正在读取云端文件清单… 已扫描 0 个文件 / 0 个目录'; };
+  tools.appendChild(refresh);
   const search=document.createElement('input'); search.type='text'; search.placeholder='按文件名或文件夹搜索（全局）…'; search.value=query;
   tools.appendChild(search);
   const only=document.createElement('label'); only.className='checkbox';

@@ -20,7 +20,7 @@ Obsidian 双云同步插件，可自由切换 **百度网盘（官方 OpenAPI）
 
 ### 方式一：从 GitHub Releases 安装（推荐）
 
-1. 打开 [Releases](https://github.com/lmc0818/Obsidian-dual-cloud-sync/releases)，下载最新版本（当前 [v0.4.11](https://github.com/lmc0818/Obsidian-dual-cloud-sync/releases/tag/v0.4.11)）附件中的 `main.js`、`manifest.json`、`styles.css`。
+1. 打开 [Releases](https://github.com/lmc0818/Obsidian-dual-cloud-sync/releases)，下载最新版本（当前 [v0.4.12](https://github.com/lmc0818/Obsidian-dual-cloud-sync/releases/tag/v0.4.12)）附件中的 `main.js`、`manifest.json`、`styles.css`。
 2. 放到 `<你的 Vault>/.obsidian/plugins/dual-cloud-sync/`（目录不存在则新建）。
 3. 在 Obsidian 中打开「设置 → 第三方插件」，点击「重新扫描插件」并启用 **Dual Cloud Sync**。
 

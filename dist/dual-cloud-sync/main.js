@@ -380,6 +380,7 @@ var PCS_UPLOAD = "https://pcs.baidu.com/rest/2.0/pcs/superfile2";
 var CHUNK_SIZE = 4 * 1024 * 1024;
 var REFRESH_MARGIN_MS = 5 * 60 * 1e3;
 var DOWNLOAD_USER_AGENT = "pan.baidu.com";
+var LIST_CONCURRENCY = 4;
 var BaiduCloudProvider = class {
   constructor(http, options) {
     this.http = http;
@@ -431,54 +432,77 @@ var BaiduCloudProvider = class {
   }
   async listAll() {
     const token = await this.ensureFreshToken();
-    const directories = [{ path: this.root, prefix: "" }];
+    const pending = [{ path: this.root, prefix: "" }];
     const visited = /* @__PURE__ */ new Set();
     const result = [];
-    for (let cursor = 0; cursor < directories.length; cursor += 1) {
-      const { path: directory, prefix } = directories[cursor];
-      if (visited.has(directory)) continue;
-      visited.add(directory);
-      let start = 0;
-      const seenPages = /* @__PURE__ */ new Set();
-      while (true) {
-        const url = `${PAN_API}/file?method=list&dir=${encodeURIComponent(directory)}&start=${start}&limit=1000&web=1&access_token=${encodeURIComponent(token)}`;
-        const data = this.readJson(await this.get(url));
-        if (data.errno === -9 && directory === this.root && start === 0) return [];
-        if (data.errno !== 0 || !Array.isArray(data.list)) {
-          throw this.authOrError(data.errno, `\u767E\u5EA6\u76EE\u5F55\u5217\u4E3E\u5931\u8D25\uFF1A${directory}`);
+    let scanned = 0;
+    let cursor = 0;
+    while (cursor < pending.length) {
+      const end = Math.min(cursor + LIST_CONCURRENCY, pending.length);
+      const slice = pending.slice(cursor, end);
+      cursor = end;
+      const batch = slice.filter((dir) => {
+        if (visited.has(dir.path)) return false;
+        visited.add(dir.path);
+        return true;
+      });
+      if (batch.length === 0) continue;
+      const pages = await Promise.all(batch.map((dir) => this.listDirectoryOnce(dir, token)));
+      for (const page of pages) {
+        result.push(...page.objects);
+        for (const subdir of page.subdirs) {
+          if (!visited.has(subdir.path)) pending.push(subdir);
         }
-        const items = data.list;
-        const signature = JSON.stringify(items.map((item) => item.path));
-        if (items.length > 0 && seenPages.has(signature)) {
-          throw new Error("\u767E\u5EA6\u5206\u9875\u8FD4\u56DE\u91CD\u590D\u5185\u5BB9\uFF0C\u5DF2\u6682\u505C\u540C\u6B65\u4EE5\u9632\u8BEF\u5224\u5220\u9664");
-        }
-        seenPages.add(signature);
-        for (const item of items) {
-          if (!item || typeof item.path !== "string" || !item.path.startsWith(`${directory}/`)) {
-            throw new Error("\u767E\u5EA6\u76EE\u5F55\u8FD4\u56DE\u8D8A\u754C\u8DEF\u5F84\uFF0C\u5DF2\u6682\u505C\u540C\u6B65");
-          }
-          const rest = item.path.slice(directory.length + 1);
-          if (!rest || Number(item.isdir) !== 1 && rest.includes("/")) {
-            throw new Error("\u767E\u5EA6\u76EE\u5F55\u8FD4\u56DE\u975E\u6CD5\u6761\u76EE\uFF0C\u5DF2\u6682\u505C\u540C\u6B65");
-          }
-          const relative = prefix ? `${prefix}/${rest}` : rest;
-          if (Number(item.isdir) === 1) {
-            if (!visited.has(item.path)) directories.push({ path: item.path, prefix: relative });
-          } else {
-            result.push({
-              path: relative,
-              size: Number(item.size ?? 0),
-              updatedAt: typeof item.server_mtime === "number" ? item.server_mtime * 1e3 : void 0,
-              hash: typeof item.md5 === "string" && /^[a-f\d]{32}$/i.test(item.md5) ? item.md5.toLowerCase() : void 0
-            });
-          }
-        }
-        if (data.has_more !== 1 && items.length < 1e3) break;
-        if (items.length === 0) throw new Error("\u767E\u5EA6\u5206\u9875\u7F3A\u5C11\u5185\u5BB9\uFF0C\u5DF2\u6682\u505C\u540C\u6B65");
-        start += items.length;
       }
+      scanned += batch.length;
+      this.options.onListProgress?.(result.length, scanned);
     }
     return result;
+  }
+  async listDirectoryOnce(directory, token) {
+    const { path: dirPath, prefix } = directory;
+    const objects = [];
+    const subdirs = [];
+    let start = 0;
+    const seenPages = /* @__PURE__ */ new Set();
+    while (true) {
+      const url = `${PAN_API}/file?method=list&dir=${encodeURIComponent(dirPath)}&start=${start}&limit=1000&web=1&access_token=${encodeURIComponent(token)}`;
+      const data = this.readJson(await this.get(url));
+      if (data.errno === -9 && dirPath === this.root && start === 0) return { objects, subdirs };
+      if (data.errno !== 0 || !Array.isArray(data.list)) {
+        throw this.authOrError(data.errno, `\u767E\u5EA6\u76EE\u5F55\u5217\u4E3E\u5931\u8D25\uFF1A${dirPath}`);
+      }
+      const items = data.list;
+      const signature = JSON.stringify(items.map((item) => item.path));
+      if (items.length > 0 && seenPages.has(signature)) {
+        throw new Error("\u767E\u5EA6\u5206\u9875\u8FD4\u56DE\u91CD\u590D\u5185\u5BB9\uFF0C\u5DF2\u6682\u505C\u540C\u6B65\u4EE5\u9632\u8BEF\u5224\u5220\u9664");
+      }
+      seenPages.add(signature);
+      for (const item of items) {
+        if (!item || typeof item.path !== "string" || !item.path.startsWith(`${dirPath}/`)) {
+          throw new Error("\u767E\u5EA6\u76EE\u5F55\u8FD4\u56DE\u8D8A\u754C\u8DEF\u5F84\uFF0C\u5DF2\u6682\u505C\u540C\u6B65");
+        }
+        const rest = item.path.slice(dirPath.length + 1);
+        if (!rest || Number(item.isdir) !== 1 && rest.includes("/")) {
+          throw new Error("\u767E\u5EA6\u76EE\u5F55\u8FD4\u56DE\u975E\u6CD5\u6761\u76EE\uFF0C\u5DF2\u6682\u505C\u540C\u6B65");
+        }
+        const relative = prefix ? `${prefix}/${rest}` : rest;
+        if (Number(item.isdir) === 1) {
+          subdirs.push({ path: item.path, prefix: relative });
+        } else {
+          objects.push({
+            path: relative,
+            size: Number(item.size ?? 0),
+            updatedAt: typeof item.server_mtime === "number" ? item.server_mtime * 1e3 : void 0,
+            hash: typeof item.md5 === "string" && /^[a-f\d]{32}$/i.test(item.md5) ? item.md5.toLowerCase() : void 0
+          });
+        }
+      }
+      if (data.has_more !== 1 && items.length < 1e3) break;
+      if (items.length === 0) throw new Error("\u767E\u5EA6\u5206\u9875\u7F3A\u5C11\u5185\u5BB9\uFF0C\u5DF2\u6682\u505C\u540C\u6B65");
+      start += items.length;
+    }
+    return { objects, subdirs };
   }
   async read(relativePath) {
     const token = await this.ensureFreshToken();
@@ -1311,7 +1335,8 @@ function findString(envelope, keys) {
 var DRIVE_ORIGIN = "https://drive-pc.quark.cn";
 var DRIVE_API = `${DRIVE_ORIGIN}/1/clouddrive`;
 var PAN_ORIGIN2 = "https://pan.quark.cn";
-var PAGE_SIZE = 50;
+var PAGE_SIZE = 200;
+var LIST_CONCURRENCY2 = 4;
 var MAX_PAGES = 1e4;
 var OSS_USER_AGENT = "aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit";
 var QUARK_WEB_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/3.14.2 Chrome/112.0.5615.165 Electron/24.1.3.8 Safari/537.36 Channel/pckk_other_ch";
@@ -1387,27 +1412,38 @@ var QuarkCloudProvider = class {
     }
     throw new Error(`\u5938\u514B\u672A\u786E\u8BA4\u6839\u76EE\u5F55\u521B\u5EFA\u6210\u529F\uFF1A${this.dirName}`);
   }
-  async listAll() {
+  async listAll(options = {}) {
     const root = await this.ensureRoot();
     const queue = [{ fid: root, prefix: "" }];
     const visited = /* @__PURE__ */ new Set();
     const result = [];
     let directories = 0;
+    const tolerant = options.tolerant ?? false;
     while (queue.length > 0) {
-      const { fid, prefix } = queue.shift();
-      if (visited.has(fid)) continue;
-      visited.add(fid);
-      const entries = await this.listDirectory(fid);
-      directories += 1;
-      for (const entry of entries) {
-        const path = prefix ? `${prefix}/${entry.name}` : entry.name;
-        if (entry.isDirectory) {
-          queue.push({ fid: entry.fid, prefix: path });
-        } else {
-          result.push({ path, size: entry.size, updatedAt: entry.updatedAt, hash: entry.hash });
-        }
+      const batch = [];
+      while (batch.length < LIST_CONCURRENCY2 && queue.length > 0) {
+        const next = queue.shift();
+        if (visited.has(next.fid)) continue;
+        visited.add(next.fid);
+        batch.push(next);
       }
-      this.onListProgress?.(result.length, directories);
+      if (batch.length === 0) break;
+      const pages = await Promise.all(batch.map(async (item) => ({
+        prefix: item.prefix,
+        entries: await this.listDirectory(item.fid, tolerant)
+      })));
+      for (const page of pages) {
+        directories += 1;
+        for (const entry of page.entries) {
+          const path = page.prefix ? `${page.prefix}/${entry.name}` : entry.name;
+          if (entry.isDirectory) {
+            queue.push({ fid: entry.fid, prefix: path });
+          } else {
+            result.push({ path, size: entry.size, updatedAt: entry.updatedAt, hash: entry.hash });
+          }
+        }
+        this.onListProgress?.(result.length, directories);
+      }
     }
     return result.sort((a, b) => a.path.localeCompare(b.path, "zh-CN"));
   }
@@ -1710,15 +1746,30 @@ var QuarkCloudProvider = class {
     if (matches.length > 1) throw new Error(`\u5938\u514B\u76EE\u5F55\u4E2D\u5B58\u5728\u591A\u4E2A\u540C\u540D\u9879\u76EE\uFF1A${name}`);
     return matches[0];
   }
-  async listDirectory(parentId) {
+  async listDirectory(parentId, tolerant = false) {
+    const attempts = tolerant ? 3 : 1;
+    let lastError;
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      try {
+        return await this.listDirectoryOnce(parentId);
+      } catch (error) {
+        if (!tolerant || !isTransientListingError(error)) throw error;
+        lastError = error instanceof Error ? error : new Error(String(error));
+        await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+      }
+    }
+    throw lastError ?? new Error("\u5938\u514B\u76EE\u5F55\u8BFB\u53D6\u5931\u8D25");
+  }
+  async listDirectoryOnce(parentId) {
     const entries = [];
     const seen = /* @__PURE__ */ new Set();
     let expectedTotal;
+    let pageSize = PAGE_SIZE;
     for (let page = 1; page <= MAX_PAGES; page += 1) {
       const data = asRecord(await this.api(`${DRIVE_API}/file/sort`, "GET", {
         pdir_fid: parentId,
         _page: String(page),
-        _size: String(PAGE_SIZE),
+        _size: String(pageSize),
         _sort: "file_name:asc",
         _fetch_total: "1",
         _fetch_sub_dirs: "0",
@@ -1731,8 +1782,12 @@ var QuarkCloudProvider = class {
       if (total === void 0) throw new Error("\u5938\u514B\u672A\u8FD4\u56DE\u6709\u6548\u76EE\u5F55\u603B\u6570");
       if (expectedTotal === void 0) expectedTotal = total;
       else if (expectedTotal !== total) throw new Error("\u5938\u514B\u76EE\u5F55\u5728\u5206\u9875\u671F\u95F4\u53D1\u751F\u53D8\u5316\uFF0C\u5DF2\u6682\u505C\u540C\u6B65");
-      if (list.length > PAGE_SIZE || entries.length + list.length > total) {
+      if (list.length > pageSize || entries.length + list.length > total) {
         throw new Error("\u5938\u514B\u5206\u9875\u6570\u636E\u4E0D\u4E00\u81F4\uFF0C\u5DF2\u6682\u505C\u540C\u6B65");
+      }
+      if (page === 1 && list.length < pageSize && list.length < total) {
+        if (list.length === 0) throw new Error("\u5938\u514B\u5206\u9875\u63D0\u524D\u7ED3\u675F\uFF0C\u5DF2\u6682\u505C\u540C\u6B65");
+        pageSize = list.length;
       }
       for (const raw of list) {
         const entry = normalizeEntry(raw);
@@ -1914,6 +1969,10 @@ function readTotal(data) {
     if (num !== void 0 && Number.isSafeInteger(num) && num >= 0) return num;
   }
   return void 0;
+}
+function isTransientListingError(error) {
+  const text = error instanceof Error ? error.message : String(error);
+  return text.includes("\u5938\u514B\u76EE\u5F55\u5728\u5206\u9875\u671F\u95F4\u53D1\u751F\u53D8\u5316") || text.includes("\u5938\u514B\u5206\u9875\u6570\u636E\u4E0D\u4E00\u81F4") || text.includes("\u5938\u514B\u5206\u9875\u8FD4\u56DE\u91CD\u590D\u6587\u4EF6\u7F16\u53F7") || text.includes("\u5938\u514B\u5206\u9875\u63D0\u524D\u7ED3\u675F");
 }
 function firstString(...values) {
   for (const value of values) {
@@ -3635,6 +3694,36 @@ function buildRemoteList(remote, local, baseline, configDir, excludePatterns) {
   }
   return entries.sort((a, b) => a.path.localeCompare(b.path, "zh-CN"));
 }
+async function buildLocalFileIndex(files, remote, baseline, lastSyncedAt, options) {
+  const maxHashBytes = options.maxHashBytes ?? 128 * 1024 * 1024;
+  const remoteByKey = new Map(remote.map((object) => [pathKey(object.path), object]));
+  const result = [];
+  let hashedBytes = 0;
+  for (const file of files) {
+    const key = pathKey(file.path);
+    const object = remoteByKey.get(key);
+    const base = baseline[key];
+    const modifiedSinceSync = lastSyncedAt !== null && file.mtime !== void 0 && file.mtime > lastSyncedAt;
+    const needsHash = !!object && file.size === object.size && (!base || base.size !== file.size || modifiedSinceSync) && hashedBytes + file.size <= maxHashBytes;
+    if (!needsHash) {
+      result.push({ path: file.path, size: file.size });
+      continue;
+    }
+    try {
+      const bytes = await options.read(file.path);
+      hashedBytes += bytes.byteLength;
+      result.push({
+        path: file.path,
+        hash: await sha256Hex(bytes),
+        md5: md5Hex(bytes),
+        size: bytes.byteLength
+      });
+    } catch {
+      result.push({ path: file.path, size: file.size });
+    }
+  }
+  return result;
+}
 async function downloadSingleRemoteFile(options) {
   const { provider, io, state, path, configDir, excludePatterns, localHash, now = Date.now() } = options;
   validateVaultPath(path);
@@ -3783,6 +3872,35 @@ var RemoteListModal = class _RemoteListModal extends import_obsidian3.Modal {
     this.onDownloadBatch = options.onDownloadBatch;
     this.onChanged = options.onChanged;
     this.onBackToAction = options.onBackToAction;
+    this.onRefresh = options.onRefresh;
+    this.loading = options.loading ?? false;
+    this.loadingText = options.loadingText ?? "\u6B63\u5728\u8BFB\u53D6\u4E91\u7AEF\u6587\u4EF6\u6E05\u5355\u2026";
+    this.cacheLabel = options.cacheLabel;
+  }
+  /** Update the in-window progress text while the cloud directory tree is being scanned. */
+  setLoading(loading, text) {
+    this.loading = loading;
+    this.loadError = void 0;
+    if (text !== void 0) this.loadingText = text;
+    if (this.contentEl) this.render();
+  }
+  setLoadingText(text) {
+    this.loadingText = text;
+    if (this.loading && this.contentEl) this.render();
+  }
+  setLoadError(message) {
+    this.loading = false;
+    this.loadError = message;
+    if (this.contentEl) this.render();
+  }
+  /** Replace the displayed entries once loading finishes, preserving the current folder. */
+  setEntries(entries, cacheLabel) {
+    this.loading = false;
+    this.loadError = void 0;
+    this.entries = [...entries].sort((a, b) => a.path.localeCompare(b.path, "zh-CN"));
+    this.folders = enumerateFolders(this.entries);
+    this.cacheLabel = cacheLabel;
+    if (this.contentEl) this.render();
   }
   onOpen() {
     super.onOpen();
@@ -3844,6 +3962,31 @@ var RemoteListModal = class _RemoteListModal extends import_obsidian3.Modal {
       this.renderProgress(contentEl, this.progress);
       return;
     }
+    if (this.loading || this.loadError) {
+      const state = contentEl.createDiv("dual-cloud-sync-hint");
+      state.setText(this.loadError ? `\u8BFB\u53D6\u4E91\u7AEF\u6E05\u5355\u5931\u8D25\uFF1A${this.loadError}` : this.loadingText);
+      const actions2 = contentEl.createDiv("dcs-sync-task-tools dcs-remote-tools");
+      if (this.onRefresh) {
+        const refreshBtn = actions2.createEl("button", {
+          cls: "dcs-remote-refresh",
+          text: "\u21BB \u91CD\u65B0\u52A0\u8F7D"
+        });
+        refreshBtn.onclick = () => {
+          void this.onRefresh?.();
+        };
+      }
+      if (this.onBackToAction) {
+        const actionBtn = actions2.createEl("button", {
+          cls: "dcs-remote-back-action",
+          text: "\u2190 \u8FD4\u56DE\u9009\u62E9\uFF08\u540C\u6B65 / \u6E05\u5355\uFF09"
+        });
+        actionBtn.onclick = () => {
+          this.close();
+          this.onBackToAction?.();
+        };
+      }
+      return;
+    }
     const visibleFolders = this.visibleFolders();
     const visibleEntries = this.visibleEntries();
     const downloadable = visibleEntries.filter((entry) => entry.status !== "in-sync").length;
@@ -3890,10 +4033,18 @@ var RemoteListModal = class _RemoteListModal extends import_obsidian3.Modal {
       };
     }
     const hintEl = contentEl.createDiv("dual-cloud-sync-hint");
+    const cacheNote = this.cacheLabel ? `\u3010${this.cacheLabel}\u3011` : "";
     hintEl.setText(
-      `${location}\uFF08${visibleFolders.length} \u4E2A\u6587\u4EF6\u5939\u3001${visibleEntries.length} \u4E2A\u76F4\u63A5\u6587\u4EF6\uFF0C\u5176\u4E2D ${downloadable} \u4E2A\u53EF\u4E0B\u8F7D\uFF1B\u4E91\u7AEF\u5408\u8BA1 ${this.entries.length} \u4E2A\u6587\u4EF6\uFF09\u3002\u70B9\u300C\u{1F4C1} ..\u300D\u6216\u6587\u4EF6\u5939\u4E0A\u65B9\u7684\u300C\u2190 \u8FD4\u56DE\u4E0A\u4E00\u7EA7\u300D\u56DE\u9000\uFF0C\u70B9\u300C\u2302 \u8FD4\u56DE\u6839\u76EE\u5F55\u300D\u76F4\u8FBE\u6839\u76EE\u5F55\uFF0C\u70B9\u6587\u4EF6\u5939\u300C\u8FDB\u5165\u300D\u9010\u5C42\u67E5\u770B\uFF0C\u70B9\u300C\u2190 \u8FD4\u56DE\u9009\u62E9\uFF08\u540C\u6B65 / \u6E05\u5355\uFF09\u300D\u56DE\u5230\u4E91\u6735\u5165\u53E3\uFF1B\u52FE\u9009\u591A\u4E2A\u6587\u4EF6\u5939\u6216\u4EFB\u610F\u591A\u4E2A\u6587\u4EF6\u540E\u4E00\u6B21\u4E0B\u8F7D\uFF1B\u672C\u5730\u5DF2\u6709\u4E0D\u540C\u5185\u5BB9\u65F6\u4F1A\u53E6\u5B58\u51B2\u7A81\u526F\u672C\uFF0C\u4E0D\u9759\u9ED8\u8986\u76D6\u3002`
+      `${cacheNote}${location}\uFF08${visibleFolders.length} \u4E2A\u6587\u4EF6\u5939\u3001${visibleEntries.length} \u4E2A\u76F4\u63A5\u6587\u4EF6\uFF0C\u5176\u4E2D ${downloadable} \u4E2A\u53EF\u4E0B\u8F7D\uFF1B\u4E91\u7AEF\u5408\u8BA1 ${this.entries.length} \u4E2A\u6587\u4EF6\uFF09\u3002\u70B9\u300C\u{1F4C1} ..\u300D\u6216\u6587\u4EF6\u5939\u4E0A\u65B9\u7684\u300C\u2190 \u8FD4\u56DE\u4E0A\u4E00\u7EA7\u300D\u56DE\u9000\uFF0C\u70B9\u300C\u2302 \u8FD4\u56DE\u6839\u76EE\u5F55\u300D\u76F4\u8FBE\u6839\u76EE\u5F55\uFF0C\u70B9\u6587\u4EF6\u5939\u300C\u8FDB\u5165\u300D\u9010\u5C42\u67E5\u770B\uFF0C\u70B9\u300C\u2190 \u8FD4\u56DE\u9009\u62E9\uFF08\u540C\u6B65 / \u6E05\u5355\uFF09\u300D\u56DE\u5230\u4E91\u6735\u5165\u53E3\uFF1B\u52FE\u9009\u591A\u4E2A\u6587\u4EF6\u5939\u6216\u4EFB\u610F\u591A\u4E2A\u6587\u4EF6\u540E\u4E00\u6B21\u4E0B\u8F7D\uFF1B\u672C\u5730\u5DF2\u6709\u4E0D\u540C\u5185\u5BB9\u65F6\u4F1A\u53E6\u5B58\u51B2\u7A81\u526F\u672C\uFF0C\u4E0D\u9759\u9ED8\u8986\u76D6\u3002`
     );
     const tools = contentEl.createDiv("dcs-sync-task-tools dcs-remote-tools");
+    if (this.onRefresh) {
+      const refreshBtn = tools.createEl("button", { cls: "dcs-remote-refresh", text: "\u21BB \u5237\u65B0\u6E05\u5355" });
+      refreshBtn.title = "\u91CD\u65B0\u626B\u63CF\u4E91\u7AEF\u76EE\u5F55\u5E76\u66F4\u65B0\u672C\u5730\u6BD4\u5BF9\u72B6\u6001";
+      refreshBtn.onclick = () => {
+        void this.onRefresh?.();
+      };
+    }
     const search = tools.createEl("input");
     search.type = "text";
     search.placeholder = "\u6309\u6587\u4EF6\u540D\u6216\u6587\u4EF6\u5939\u641C\u7D22\uFF08\u5168\u5C40\uFF09\u2026";
@@ -4246,6 +4397,27 @@ function formatBytes(bytes) {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
+}
+
+// src/remote-list-cache.ts
+var REMOTE_LIST_TTL_MS = 3 * 60 * 1e3;
+var LOCAL_INDEX_HASH_BUDGET_BYTES = 128 * 1024 * 1024;
+function fingerprint(input) {
+  let hash = 2166136261;
+  for (let index = 0; index < input.length; index += 1) {
+    hash ^= input.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0");
+}
+function makeRemoteListCacheKey(providerId, remoteRoot, credential) {
+  return `${providerId}:${fingerprint(remoteRoot)}:${fingerprint(credential)}`;
+}
+function freshRemoteListCache(cache, key, now = Date.now(), ttlMs = REMOTE_LIST_TTL_MS) {
+  if (!cache || cache.key !== key) return null;
+  const age = now - cache.at;
+  if (age < 0 || age >= ttlMs) return null;
+  return cache;
 }
 
 // src/open-external.ts
@@ -5906,6 +6078,8 @@ var DualCloudSyncPlugin = class extends import_obsidian6.Plugin {
     this.qrSession = null;
     this.qrLogin = null;
     this.activeSyncSession = null;
+    this.remoteListCache = null;
+    this.loadingRemoteList = false;
   }
   async onload() {
     await this.loadSettings();
@@ -6048,7 +6222,8 @@ var DualCloudSyncPlugin = class extends import_obsidian6.Plugin {
         remoteBasePath: this.settings.baidu.remoteBasePath,
         onTokenRefreshed: async (refreshed) => {
           await this.credentials.setBaiduTokens(refreshed);
-        }
+        },
+        onListProgress
       });
     }
     const cookie = this.credentials.getQuarkCookie();
@@ -6224,6 +6399,7 @@ var DualCloudSyncPlugin = class extends import_obsidian6.Plugin {
     };
   }
   reportSyncResult(providerId, summary, mode, manual) {
+    this.invalidateRemoteListCache();
     const message = `\u540C\u6B65\u5B8C\u6210\uFF08${getSyncModeDefinition(mode).label}\uFF09\uFF1A\u4E0A\u4F20 ${summary.uploaded}\uFF0C\u4E0B\u8F7D ${summary.downloaded}\uFF0C\u5220\u9664 ${summary.deleted}\uFF0C\u51B2\u7A81\u526F\u672C ${summary.conflicts.length}\uFF0C\u8DF3\u8FC7 ${summary.skipped.length}\uFF0C\u9519\u8BEF ${summary.errors.length}\uFF08${summary.durationMs} ms\uFF09`;
     this.appendLog(providerId, summary.errors.length > 0 ? "error" : "info", message);
     for (const error of summary.errors) this.appendLog(providerId, "error", error);
@@ -6336,143 +6512,156 @@ var DualCloudSyncPlugin = class extends import_obsidian6.Plugin {
       }
     }).open();
   }
+  /** Invalidate the cached browse-only listing when sync or download changes remote/local state. */
+  invalidateRemoteListCache() {
+    this.remoteListCache = null;
+  }
+  remoteListCacheKey(providerId) {
+    const root = providerId === "baidu" ? this.settings.baidu.remoteBasePath : this.settings.quark.remoteDirName;
+    const credential = providerId === "baidu" ? this.credentials.getBaiduTokens()?.accessToken ?? "" : this.credentials.getQuarkCookie();
+    return makeRemoteListCacheKey(providerId, root, credential);
+  }
   /**
-   * Build a lightweight local index for the cloud listing. Only files whose contents
-   * could actually differ from the cloud copy are read and hashed; unchanged baseline
-   * files need only their stat() data, so large vaults open the listing instantly.
+   * Build a lightweight local index for the cloud listing. Only candidate files whose contents
+   * could differ from the cloud copy are read and hashed, bounded by a fixed byte budget.
    */
   async collectLocalFileIndex(remote, baseline, lastSyncedAt) {
     const io = this.createVaultIO();
     const entries = await io.listFiles();
-    const remoteByKey = new Map(remote.map((object) => [pathKey(object.path), object]));
-    const result = [];
+    const stats = [];
     for (const file of entries) {
       if (!isSyncablePath(file.path, file.size, io.configDir, this.settings.excludePatterns, this.settings.maxFileBytes)) continue;
-      const key = pathKey(file.path);
-      const object = remoteByKey.get(key);
-      const base = baseline[key];
-      const modifiedSinceSync = lastSyncedAt !== null && file.mtime !== void 0 && file.mtime > lastSyncedAt;
-      const needsHash = !!object && file.size === object.size && (!base || base.size !== file.size || modifiedSinceSync);
-      if (!needsHash) {
-        result.push({ path: file.path, size: file.size });
-        continue;
-      }
-      try {
-        const bytes = await io.read(file.path);
-        result.push({
-          path: file.path,
-          hash: await sha256Hex(bytes),
-          md5: md5Hex(bytes),
-          size: bytes.byteLength
-        });
-      } catch {
-        result.push({ path: file.path, size: file.size });
-      }
+      stats.push({ path: file.path, size: file.size, mtime: file.mtime });
     }
-    return result;
+    return buildLocalFileIndex(stats, remote, baseline, lastSyncedAt, {
+      maxHashBytes: LOCAL_INDEX_HASH_BUDGET_BYTES,
+      read: (path) => io.read(path)
+    });
   }
   /** Show cloud file names only; download individual file contents on demand. */
   async showRemoteListModal() {
     const providerId = this.settings.provider;
     const state = this.settings.states[providerId];
-    const loading = new import_obsidian6.Notice("\u6B63\u5728\u8BFB\u53D6\u4E91\u7AEF\u6587\u4EF6\u6E05\u5355\u2026", 0);
-    const updateLoading = (text) => {
-      try {
-        loading.setMessage(text);
-      } catch {
-      }
-    };
-    const dismissLoading = () => {
-      try {
-        loading.hide();
-      } catch {
-      }
-    };
+    const cacheKey = this.remoteListCacheKey(providerId);
+    const cached = freshRemoteListCache(this.remoteListCache, cacheKey);
+    let progressSink;
+    let provider;
     try {
-      const provider = this.createProvider(providerId, (files, directories) => {
-        updateLoading(`\u6B63\u5728\u8BFB\u53D6\u4E91\u7AEF\u6587\u4EF6\u6E05\u5355\u2026 \u5DF2\u626B\u63CF ${files} \u4E2A\u6587\u4EF6 / ${directories} \u4E2A\u76EE\u5F55`);
+      provider = this.createProvider(providerId, (files, directories) => {
+        progressSink?.(files, directories);
       });
-      await provider.ensureRoot();
-      updateLoading("\u6B63\u5728\u8BFB\u53D6\u4E91\u7AEF\u6587\u4EF6\u6E05\u5355\u2026 \u6B63\u5728\u626B\u63CF\u4E91\u7AEF\u76EE\u5F55");
-      const remote = await provider.listAll();
-      updateLoading(`\u6B63\u5728\u6BD4\u5BF9\u672C\u5730\u6587\u4EF6\u2026 \u4E91\u7AEF ${remote.length} \u4E2A\u6587\u4EF6`);
-      const local = await this.collectLocalFileIndex(remote, state.snapshots, state.lastSyncedAt);
-      const entries = buildRemoteList(
-        remote,
-        local,
-        state.snapshots,
-        this.app.vault.configDir,
-        this.settings.excludePatterns
-      );
-      dismissLoading();
-      new RemoteListModal({
-        app: this.app,
-        entries,
-        onDownload: async (path) => {
-          this.applyingRemote = true;
+    } catch (error) {
+      new import_obsidian6.Notice(`\u8BFB\u53D6\u4E91\u7AEF\u6E05\u5355\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
+    let modal;
+    const load = async () => {
+      const view = modal;
+      if (!view || this.loadingRemoteList) return;
+      this.loadingRemoteList = true;
+      progressSink = (files, directories) => {
+        view.setLoadingText(`\u6B63\u5728\u8BFB\u53D6\u4E91\u7AEF\u6587\u4EF6\u6E05\u5355\u2026 \u5DF2\u626B\u63CF ${files} \u4E2A\u6587\u4EF6 / ${directories} \u4E2A\u76EE\u5F55`);
+      };
+      view.setLoading(true, "\u6B63\u5728\u8BFB\u53D6\u4E91\u7AEF\u6587\u4EF6\u6E05\u5355\u2026");
+      try {
+        await provider.ensureRoot();
+        view.setLoadingText("\u6B63\u5728\u8BFB\u53D6\u4E91\u7AEF\u6587\u4EF6\u6E05\u5355\u2026 \u6B63\u5728\u626B\u63CF\u4E91\u7AEF\u76EE\u5F55");
+        const remote = await provider.listAll({ tolerant: true });
+        view.setLoadingText(`\u6B63\u5728\u6BD4\u5BF9\u672C\u5730\u6587\u4EF6\u2026 \u4E91\u7AEF ${remote.length} \u4E2A\u6587\u4EF6`);
+        const local = await this.collectLocalFileIndex(remote, state.snapshots, state.lastSyncedAt);
+        const entries = buildRemoteList(
+          remote,
+          local,
+          state.snapshots,
+          this.app.vault.configDir,
+          this.settings.excludePatterns
+        );
+        const at = Date.now();
+        this.remoteListCache = { key: cacheKey, at, value: entries };
+        view.setEntries(entries, `\u6E05\u5355\u7F13\u5B58 ${new Date(at).toLocaleTimeString()}\uFF0C\u70B9\u300C\u21BB \u5237\u65B0\u6E05\u5355\u300D\u83B7\u53D6\u6700\u65B0`);
+      } catch (error) {
+        const text = error instanceof Error ? error.message : String(error);
+        view.setLoadError(text);
+        new import_obsidian6.Notice(`\u8BFB\u53D6\u4E91\u7AEF\u6E05\u5355\u5931\u8D25\uFF1A${text}`);
+      } finally {
+        this.loadingRemoteList = false;
+        progressSink = void 0;
+      }
+    };
+    modal = new RemoteListModal({
+      app: this.app,
+      entries: cached?.value ?? [],
+      loading: !cached,
+      cacheLabel: cached ? `\u6E05\u5355\u7F13\u5B58 ${new Date(cached.at).toLocaleTimeString()}\uFF0C\u70B9\u300C\u21BB \u5237\u65B0\u6E05\u5355\u300D\u83B7\u53D6\u6700\u65B0` : void 0,
+      onRefresh: () => {
+        void load();
+      },
+      onDownload: async (path) => {
+        this.applyingRemote = true;
+        try {
+          const io = this.createVaultIO();
+          let currentHash = null;
           try {
-            const io = this.createVaultIO();
+            currentHash = await sha256Hex(await io.read(path));
+          } catch {
+            currentHash = null;
+          }
+          const result = await downloadSingleRemoteFile({
+            provider,
+            io,
+            state,
+            path,
+            configDir: this.app.vault.configDir,
+            excludePatterns: this.settings.excludePatterns,
+            localHash: currentHash
+          });
+          this.invalidateRemoteListCache();
+          return result;
+        } finally {
+          this.applyingRemote = false;
+        }
+      },
+      onDownloadBatch: async (items, hooks) => {
+        this.applyingRemote = true;
+        try {
+          const io = this.createVaultIO();
+          const preciseItems = [];
+          for (const item of items) {
+            if (item.inSync) {
+              preciseItems.push(item);
+              continue;
+            }
             let currentHash = null;
             try {
-              currentHash = await sha256Hex(await io.read(path));
+              currentHash = await sha256Hex(await io.read(item.path));
             } catch {
               currentHash = null;
             }
-            return await downloadSingleRemoteFile({
-              provider,
-              io,
-              state,
-              path,
-              configDir: this.app.vault.configDir,
-              excludePatterns: this.settings.excludePatterns,
-              localHash: currentHash
-            });
-          } finally {
-            this.applyingRemote = false;
+            preciseItems.push({ ...item, localHash: currentHash });
           }
-        },
-        onDownloadBatch: async (items, hooks) => {
-          this.applyingRemote = true;
-          try {
-            const io = this.createVaultIO();
-            const preciseItems = [];
-            for (const item of items) {
-              if (item.inSync) {
-                preciseItems.push(item);
-                continue;
-              }
-              let currentHash = null;
-              try {
-                currentHash = await sha256Hex(await io.read(item.path));
-              } catch {
-                currentHash = null;
-              }
-              preciseItems.push({ ...item, localHash: currentHash });
-            }
-            return await downloadSelectedRemoteFiles({
-              provider,
-              io,
-              state,
-              items: preciseItems,
-              configDir: this.app.vault.configDir,
-              excludePatterns: this.settings.excludePatterns,
-              shouldCancel: hooks.shouldCancel,
-              onProgress: hooks.onProgress
-            });
-          } finally {
-            this.applyingRemote = false;
-          }
-        },
-        onChanged: async () => {
-          await this.saveSettings();
-        },
-        onBackToAction: () => this.openCloudActionModal()
-      }).open();
-    } catch (error) {
-      dismissLoading();
-      const text = error instanceof Error ? error.message : String(error);
-      new import_obsidian6.Notice(`\u8BFB\u53D6\u4E91\u7AEF\u6E05\u5355\u5931\u8D25\uFF1A${text}`);
-    }
+          const summary = await downloadSelectedRemoteFiles({
+            provider,
+            io,
+            state,
+            items: preciseItems,
+            configDir: this.app.vault.configDir,
+            excludePatterns: this.settings.excludePatterns,
+            shouldCancel: hooks.shouldCancel,
+            onProgress: hooks.onProgress
+          });
+          this.invalidateRemoteListCache();
+          return summary;
+        } finally {
+          this.applyingRemote = false;
+        }
+      },
+      onChanged: async () => {
+        await this.saveSettings();
+      },
+      onBackToAction: () => this.openCloudActionModal()
+    });
+    modal.open();
+    if (!cached) await load();
   }
   createVaultIO() {
     return createVaultIO(

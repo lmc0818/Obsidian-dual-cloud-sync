@@ -8,12 +8,15 @@ import {
   type BatchDownloadItem,
   type BatchDownloadProgress,
   type BatchDownloadSummary,
+  type LocalFileStat,
+  type LocalIndexOptions,
   type RemoteFolderEntry,
   type RemoteListEntry,
   type SingleDownloadResult,
 } from './remote-list-core.ts';
 
 export {
+  buildLocalFileIndex,
   buildRemoteList,
   downloadSelectedRemoteFiles,
   downloadSingleRemoteFile,
@@ -22,6 +25,8 @@ export {
   type BatchDownloadItem,
   type BatchDownloadProgress,
   type BatchDownloadSummary,
+  type LocalFileStat,
+  type LocalIndexOptions,
   type RemoteFolderEntry,
   type RemoteListEntry,
   type RemoteListLocalFile,
@@ -37,6 +42,11 @@ export interface BatchDownloadHooks {
 export interface RemoteListModalOptions {
   app: App;
   entries: RemoteListEntry[];
+  /** Show a loading placeholder immediately and fill entries when the cloud scan finishes. */
+  loading?: boolean;
+  loadingText?: string;
+  cacheLabel?: string;
+  onRefresh?: () => void | Promise<void>;
   onDownload: (path: string, localHash: string | null) => Promise<SingleDownloadResult>;
   onDownloadBatch?: (items: BatchDownloadItem[], hooks: BatchDownloadHooks) => Promise<BatchDownloadSummary>;
   onChanged?: () => void | Promise<void>;
@@ -45,12 +55,13 @@ export interface RemoteListModalOptions {
 }
 
 export class RemoteListModal extends Modal {
-  private readonly entries: RemoteListEntry[];
-  private readonly folders: RemoteFolderEntry[];
+  private entries: RemoteListEntry[];
+  private folders: RemoteFolderEntry[];
   private readonly onDownload: RemoteListModalOptions['onDownload'];
   private readonly onDownloadBatch?: RemoteListModalOptions['onDownloadBatch'];
   private readonly onChanged?: RemoteListModalOptions['onChanged'];
   private readonly onBackToAction?: RemoteListModalOptions['onBackToAction'];
+  private readonly onRefresh?: RemoteListModalOptions['onRefresh'];
   private readonly selected = new Set<string>();
   private query = '';
   private onlyDownloadable = false;
@@ -59,6 +70,10 @@ export class RemoteListModal extends Modal {
   private batchRunning = false;
   private batchCancelled = false;
   private progress: BatchDownloadProgress | null = null;
+  private loading: boolean;
+  private loadingText: string;
+  private loadError: string | undefined;
+  private cacheLabel: string | undefined;
 
   constructor(options: RemoteListModalOptions) {
     super(options.app);
@@ -68,6 +83,39 @@ export class RemoteListModal extends Modal {
     this.onDownloadBatch = options.onDownloadBatch;
     this.onChanged = options.onChanged;
     this.onBackToAction = options.onBackToAction;
+    this.onRefresh = options.onRefresh;
+    this.loading = options.loading ?? false;
+    this.loadingText = options.loadingText ?? '正在读取云端文件清单…';
+    this.cacheLabel = options.cacheLabel;
+  }
+
+  /** Update the in-window progress text while the cloud directory tree is being scanned. */
+  setLoading(loading: boolean, text?: string): void {
+    this.loading = loading;
+    this.loadError = undefined;
+    if (text !== undefined) this.loadingText = text;
+    if (this.contentEl) this.render();
+  }
+
+  setLoadingText(text: string): void {
+    this.loadingText = text;
+    if (this.loading && this.contentEl) this.render();
+  }
+
+  setLoadError(message: string): void {
+    this.loading = false;
+    this.loadError = message;
+    if (this.contentEl) this.render();
+  }
+
+  /** Replace the displayed entries once loading finishes, preserving the current folder. */
+  setEntries(entries: readonly RemoteListEntry[], cacheLabel?: string): void {
+    this.loading = false;
+    this.loadError = undefined;
+    this.entries = [...entries].sort((a, b) => a.path.localeCompare(b.path, 'zh-CN'));
+    this.folders = enumerateFolders(this.entries);
+    this.cacheLabel = cacheLabel;
+    if (this.contentEl) this.render();
   }
 
   onOpen(): void {
@@ -139,6 +187,30 @@ export class RemoteListModal extends Modal {
       return;
     }
 
+    if (this.loading || this.loadError) {
+      const state = contentEl.createDiv('dual-cloud-sync-hint');
+      state.setText(this.loadError ? `读取云端清单失败：${this.loadError}` : this.loadingText);
+      const actions = contentEl.createDiv('dcs-sync-task-tools dcs-remote-tools');
+      if (this.onRefresh) {
+        const refreshBtn = actions.createEl('button', {
+          cls: 'dcs-remote-refresh',
+          text: '↻ 重新加载',
+        });
+        refreshBtn.onclick = () => { void this.onRefresh?.(); };
+      }
+      if (this.onBackToAction) {
+        const actionBtn = actions.createEl('button', {
+          cls: 'dcs-remote-back-action',
+          text: '← 返回选择（同步 / 清单）',
+        });
+        actionBtn.onclick = () => {
+          this.close();
+          this.onBackToAction?.();
+        };
+      }
+      return;
+    }
+
     const visibleFolders = this.visibleFolders();
     const visibleEntries = this.visibleEntries();
     const downloadable = visibleEntries.filter((entry) => entry.status !== 'in-sync').length;
@@ -189,11 +261,17 @@ export class RemoteListModal extends Modal {
     }
 
     const hintEl = contentEl.createDiv('dual-cloud-sync-hint');
+    const cacheNote = this.cacheLabel ? `【${this.cacheLabel}】` : '';
     hintEl.setText(
-      `${location}（${visibleFolders.length} 个文件夹、${visibleEntries.length} 个直接文件，其中 ${downloadable} 个可下载；云端合计 ${this.entries.length} 个文件）。点「📁 ..」或文件夹上方的「← 返回上一级」回退，点「⌂ 返回根目录」直达根目录，点文件夹「进入」逐层查看，点「← 返回选择（同步 / 清单）」回到云朵入口；勾选多个文件夹或任意多个文件后一次下载；本地已有不同内容时会另存冲突副本，不静默覆盖。`,
+      `${cacheNote}${location}（${visibleFolders.length} 个文件夹、${visibleEntries.length} 个直接文件，其中 ${downloadable} 个可下载；云端合计 ${this.entries.length} 个文件）。点「📁 ..」或文件夹上方的「← 返回上一级」回退，点「⌂ 返回根目录」直达根目录，点文件夹「进入」逐层查看，点「← 返回选择（同步 / 清单）」回到云朵入口；勾选多个文件夹或任意多个文件后一次下载；本地已有不同内容时会另存冲突副本，不静默覆盖。`,
     );
 
     const tools = contentEl.createDiv('dcs-sync-task-tools dcs-remote-tools');
+    if (this.onRefresh) {
+      const refreshBtn = tools.createEl('button', { cls: 'dcs-remote-refresh', text: '↻ 刷新清单' });
+      refreshBtn.title = '重新扫描云端目录并更新本地比对状态';
+      refreshBtn.onclick = () => { void this.onRefresh?.(); };
+    }
     const search = tools.createEl('input');
     search.type = 'text';
     search.placeholder = '按文件名或文件夹搜索（全局）…';

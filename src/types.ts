@@ -96,8 +96,11 @@ export interface CloudProvider {
   checkConnection(): Promise<AccountInfo>;
   /** Ensure the configured root folder exists; returns its provider-native identifier. */
   ensureRoot(): Promise<string>;
-  /** Recursively list all files (not directories) under the provider root. */
-  listAll(): Promise<CloudObject[]>;
+  /**
+   * Recursively list all files (not directories) under the provider root.
+   * `tolerant` allows retrying transient pagination changes (used by the browse-only listing).
+   */
+  listAll(options?: { tolerant?: boolean }): Promise<CloudObject[]>;
   /** Read a file by its path relative to the provider root. */
   read(relativePath: string): Promise<Uint8Array>;
   /**

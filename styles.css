@@ -619,6 +619,14 @@
   align-items: center;
 }
 
+.dcs-remote-refresh {
+  flex: none;
+  padding: 4px 10px;
+  font-size: var(--font-ui-smaller);
+  color: var(--interactive-accent);
+  white-space: nowrap;
+}
+
 .dcs-remote-checkbox {
   display: inline-flex;
   align-items: center;

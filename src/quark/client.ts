@@ -20,7 +20,8 @@ import type {
 const DRIVE_ORIGIN = 'https://drive-pc.quark.cn';
 const DRIVE_API = `${DRIVE_ORIGIN}/1/clouddrive`;
 const PAN_ORIGIN = 'https://pan.quark.cn';
-const PAGE_SIZE = 50;
+const PAGE_SIZE = 200;
+const LIST_CONCURRENCY = 4;
 const MAX_PAGES = 10000;
 const OSS_USER_AGENT = 'aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit';
 const QUARK_WEB_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/3.14.2 Chrome/112.0.5615.165 Electron/24.1.3.8 Safari/537.36 Channel/pckk_other_ch';
@@ -123,27 +124,38 @@ export class QuarkCloudProvider implements CloudProvider {
     throw new Error(`夸克未确认根目录创建成功：${this.dirName}`);
   }
 
-  async listAll(): Promise<CloudObject[]> {
+  async listAll(options: { tolerant?: boolean } = {}): Promise<CloudObject[]> {
     const root = await this.ensureRoot();
     const queue: Array<{ fid: string; prefix: string }> = [{ fid: root, prefix: '' }];
     const visited = new Set<string>();
     const result: CloudObject[] = [];
     let directories = 0;
+    const tolerant = options.tolerant ?? false;
     while (queue.length > 0) {
-      const { fid, prefix } = queue.shift()!;
-      if (visited.has(fid)) continue;
-      visited.add(fid);
-      const entries = await this.listDirectory(fid);
-      directories += 1;
-      for (const entry of entries) {
-        const path = prefix ? `${prefix}/${entry.name}` : entry.name;
-        if (entry.isDirectory) {
-          queue.push({ fid: entry.fid, prefix: path });
-        } else {
-          result.push({ path, size: entry.size, updatedAt: entry.updatedAt, hash: entry.hash });
-        }
+      const batch: Array<{ fid: string; prefix: string }> = [];
+      while (batch.length < LIST_CONCURRENCY && queue.length > 0) {
+        const next = queue.shift()!;
+        if (visited.has(next.fid)) continue;
+        visited.add(next.fid);
+        batch.push(next);
       }
-      this.onListProgress?.(result.length, directories);
+      if (batch.length === 0) break;
+      const pages = await Promise.all(batch.map(async (item) => ({
+        prefix: item.prefix,
+        entries: await this.listDirectory(item.fid, tolerant),
+      })));
+      for (const page of pages) {
+        directories += 1;
+        for (const entry of page.entries) {
+          const path = page.prefix ? `${page.prefix}/${entry.name}` : entry.name;
+          if (entry.isDirectory) {
+            queue.push({ fid: entry.fid, prefix: path });
+          } else {
+            result.push({ path, size: entry.size, updatedAt: entry.updatedAt, hash: entry.hash });
+          }
+        }
+        this.onListProgress?.(result.length, directories);
+      }
     }
     return result.sort((a, b) => a.path.localeCompare(b.path, 'zh-CN'));
   }
@@ -469,15 +481,31 @@ export class QuarkCloudProvider implements CloudProvider {
     return matches[0];
   }
 
-  private async listDirectory(parentId: string): Promise<QuarkEntry[]> {
+  private async listDirectory(parentId: string, tolerant = false): Promise<QuarkEntry[]> {
+    const attempts = tolerant ? 3 : 1;
+    let lastError: Error | undefined;
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      try {
+        return await this.listDirectoryOnce(parentId);
+      } catch (error) {
+        if (!tolerant || !isTransientListingError(error)) throw error;
+        lastError = error instanceof Error ? error : new Error(String(error));
+        await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+      }
+    }
+    throw lastError ?? new Error('夸克目录读取失败');
+  }
+
+  private async listDirectoryOnce(parentId: string): Promise<QuarkEntry[]> {
     const entries: QuarkEntry[] = [];
     const seen = new Set<string>();
     let expectedTotal: number | undefined;
+    let pageSize = PAGE_SIZE;
     for (let page = 1; page <= MAX_PAGES; page += 1) {
       const data = asRecord(await this.api(`${DRIVE_API}/file/sort`, 'GET', {
         pdir_fid: parentId,
         _page: String(page),
-        _size: String(PAGE_SIZE),
+        _size: String(pageSize),
         _sort: 'file_name:asc',
         _fetch_total: '1',
         _fetch_sub_dirs: '0',
@@ -490,8 +518,13 @@ export class QuarkCloudProvider implements CloudProvider {
       if (total === undefined) throw new Error('夸克未返回有效目录总数');
       if (expectedTotal === undefined) expectedTotal = total;
       else if (expectedTotal !== total) throw new Error('夸克目录在分页期间发生变化，已暂停同步');
-      if (list.length > PAGE_SIZE || entries.length + list.length > total) {
+      if (list.length > pageSize || entries.length + list.length > total) {
         throw new Error('夸克分页数据不一致，已暂停同步');
+      }
+      // Some Quark endpoints cap _size below the requested value; adopt the effective page size.
+      if (page === 1 && list.length < pageSize && list.length < total) {
+        if (list.length === 0) throw new Error('夸克分页提前结束，已暂停同步');
+        pageSize = list.length;
       }
       for (const raw of list) {
         const entry = normalizeEntry(raw);
@@ -698,6 +731,14 @@ function readTotal(data: Record<string, unknown>): number | undefined {
     if (num !== undefined && Number.isSafeInteger(num) && num >= 0) return num;
   }
   return undefined;
+}
+
+function isTransientListingError(error: unknown): boolean {
+  const text = error instanceof Error ? error.message : String(error);
+  return text.includes('夸克目录在分页期间发生变化')
+    || text.includes('夸克分页数据不一致')
+    || text.includes('夸克分页返回重复文件编号')
+    || text.includes('夸克分页提前结束');
 }
 
 function firstString(...values: unknown[]): string | undefined {

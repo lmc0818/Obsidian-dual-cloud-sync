@@ -16,13 +16,13 @@ Obsidian 双云同步插件，可自由切换 **百度网盘（官方 OpenAPI）
 - **四步坚果云式交互**：同步确认 → 扫描远端 → 任务列表确认 → 执行同步，支持隐藏后恢复、进度显示与随时停止。
 - **云端清单按需下载**：只读取文件名、大小与状态，不自动下载正文；支持多文件夹 / 多文件勾选批量下载、逐层浏览、`📁 ..` 返回上一级、返回根目录与面包屑。
 - **授权与配置迁移**：百度网页 OAuth 授权（自动唤起浏览器）+ 仅百度网盘显示的配置导出/导入配对码；夸克二维码扫码登录。
-- **安全默认**：排除 `.obsidian`、`.trash`、`.git`、临时文件与冲突副本；写入前做原子校验，只有整轮成功才提交同步基线。
+- **安全默认与断点续传**：排除 `.obsidian`、`.trash`、`.git`、临时文件与冲突副本；写入前做原子校验，每成功一个文件即增量保存该文件基线，失败或停止后重跑不会重做已完成文件；同步时间戳只在整轮成功时提交。
 
 ## 安装
 
 ### 方式一：从 GitHub Releases 安装（推荐）
 
-1. 打开 [Releases](https://github.com/lmc0818/Obsidian-dual-cloud-sync/releases)，下载最新版本（当前 [v0.4.19](https://github.com/lmc0818/Obsidian-dual-cloud-sync/releases/tag/v0.4.19)）附件中的 `main.js`、`manifest.json`、`styles.css`。
+1. 打开 [Releases](https://github.com/lmc0818/Obsidian-dual-cloud-sync/releases)，下载最新版本（当前 [v0.4.20](https://github.com/lmc0818/Obsidian-dual-cloud-sync/releases/tag/v0.4.20)）附件中的 `main.js`、`manifest.json`、`styles.css`。
 2. 放到 `<你的 Vault>/.obsidian/plugins/dual-cloud-sync/`（目录不存在则新建）。
 3. 在 Obsidian 中打开「设置 → 第三方插件」，点击「重新扫描插件」并启用 **Dual Cloud Sync**。
 

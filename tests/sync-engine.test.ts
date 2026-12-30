@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { sha256Hex } from '../src/hash.ts';
 import { executeSync, prepareSync, runSync, SyncCancelledError, type ApplyProgress, type SyncTaskItem } from '../src/sync-engine.ts';
+import type { CloudProvider } from '../src/types.ts';
 import { dec, emptyState, enc, MemoryCloud, MemoryVault } from './helpers.ts';
 
 function engine(provider: MemoryCloud, state: ReturnType<typeof emptyState>, io: MemoryVault, deviceId: string, now = 1000) {
@@ -152,8 +154,91 @@ test('cancellation during apply aborts without committing the sync baseline', as
     () => executeSync(prepared, { shouldCancel: () => ++checks >= 1 }),
     SyncCancelledError,
   );
-  assert.equal(Object.keys(state.snapshots).length, 0, 'cancelled sync must not commit baseline');
+  assert.equal(Object.keys(state.snapshots).length, 0, 'cancelled before any file is applied must not claim a baseline');
+  assert.equal(state.lastSyncedAt, null);
   assert.equal(dec(vault.files.get('notes/x.md')!), 'X');
+});
+
+test('per-file checkpoints survive a mid-pass failure and the retry skips completed files', async () => {
+  const cloud = new MemoryCloud();
+  const vault = new MemoryVault();
+  const state = emptyState();
+  vault.set('notes/a.md', 'AAA', 1000);
+  vault.set('notes/b.md', 'BBB', 1000);
+  vault.set('notes/c.md', 'CCC', 1000);
+
+  let writes = 0;
+  const flaky: CloudProvider = {
+    id: cloud.id,
+    checkConnection: () => cloud.checkConnection(),
+    ensureRoot: () => cloud.ensureRoot(),
+    listAll: () => cloud.listAll(),
+    read: (path) => cloud.read(path),
+    delete: (path) => cloud.delete(path),
+    write: async (path, content, options) => {
+      writes += 1;
+      if (writes === 2) throw new Error('百度分片上传超时');
+      return cloud.write(path, content, options);
+    },
+  };
+  let checkpoints = 0;
+  await assert.rejects(
+    () => runSync({
+      provider: flaky, state, io: vault, deviceId: 'device-a',
+      excludePatterns: [], maxFileBytes: 1024 * 1024, now: 1000,
+      onCheckpoint: () => { checkpoints += 1; },
+    }),
+    /百度分片上传超时/,
+  );
+  assert.equal(checkpoints, 1, 'only the completed file is checkpointed');
+  assert.deepEqual(state.snapshots['notes/a.md'], { hash: await sha256Hex(enc('AAA')), size: 3 });
+  assert.equal(state.snapshots['notes/b.md'], undefined, 'failed file must not be claimed');
+  assert.equal(state.snapshots['notes/c.md'], undefined, 'untouched file must not be claimed');
+  assert.equal(state.lastSyncedAt, null, 'full-pass timestamp is committed only on a complete pass');
+
+  const retries: string[] = [];
+  const recovering: CloudProvider = {
+    ...flaky,
+    write: async (path, content, options) => {
+      retries.push(path);
+      return cloud.write(path, content, options);
+    },
+  };
+  const resumed = await runSync({
+    provider: recovering, state, io: vault, deviceId: 'device-a',
+    excludePatterns: [], maxFileBytes: 1024 * 1024, now: 2000,
+    onCheckpoint: () => { checkpoints += 1; },
+  });
+  assert.equal(resumed.errors.length, 0);
+  assert.deepEqual(retries, ['notes/b.md', 'notes/c.md'], 'completed file is not uploaded again');
+  assert.equal(resumed.uploaded, 2);
+  assert.equal(state.lastSyncedAt, 2000);
+  assert.equal(Object.keys(state.snapshots).length, 3);
+});
+
+test('cancellation keeps checkpoints for files completed before the stop', async () => {
+  const cloud = new MemoryCloud();
+  const vault = new MemoryVault();
+  const state = emptyState();
+  vault.set('notes/a.md', 'AAA', 1000);
+  vault.set('notes/b.md', 'BBB', 1000);
+
+  let applies = 0;
+  let checkpoints = 0;
+  await assert.rejects(
+    () => runSync({
+      provider: cloud, state, io: vault, deviceId: 'device-a',
+      excludePatterns: [], maxFileBytes: 1024 * 1024, now: 1000,
+      onApply: () => { applies += 1; },
+      shouldCancel: () => applies >= 1,
+      onCheckpoint: () => { checkpoints += 1; },
+    }),
+    SyncCancelledError,
+  );
+  assert.equal(checkpoints, 1);
+  assert.deepEqual(state.snapshots['notes/a.md'], { hash: await sha256Hex(enc('AAA')), size: 3 });
+  assert.equal(state.snapshots['notes/b.md'], undefined);
+  assert.equal(state.lastSyncedAt, null);
 });
 
 test('subsequent syncs reuse the baseline and never re-read unchanged local files', async () => {

@@ -9,7 +9,7 @@ import {
 } from './mirror.ts';
 import { isSyncablePath, pathKey } from './paths.ts';
 import { DEFAULT_SYNC_MODE, type SyncMode } from './sync-modes.ts';
-import type { CloudProvider, ProviderSyncState, SyncSummary } from './types.ts';
+import type { CloudProvider, MirrorSnapshot, ProviderSyncState, SyncSummary } from './types.ts';
 
 export type { SyncActionLabel, SyncTaskItem } from './mirror.ts';
 
@@ -55,11 +55,17 @@ export interface SyncHooks {
   onScan?: (progress: ScanProgress) => void;
   onPlan?: (tasks: SyncTaskItem[]) => void;
   onApply?: (progress: ApplyProgress) => void;
+  /**
+   * Called after each successful per-file baseline checkpoint. The host should
+   * persist settings here so a later failure, cancellation, or crash does not
+   * re-apply files that already succeeded.
+   */
+  onCheckpoint?: () => void | Promise<void>;
   shouldCancel?: () => boolean;
 }
 
 export class SyncCancelledError extends Error {
-  constructor(message = '同步已停止，本次同步基线未提交') {
+  constructor(message = '同步已停止，已完成文件的进度已保存，下次同步将从此继续') {
     super(message);
     this.name = 'SyncCancelledError';
   }
@@ -184,8 +190,22 @@ export async function executeSync(prepared: PreparedSync, hooks: SyncHooks = {})
     return summary;
   }
 
-  const committed: Record<string, { hash: string; size: number }> = { ...plan.nextSnapshots };
-  const snapshot = (hash: string, size: number) => ({ hash, size });
+  // Start from the committed baseline, not plan.nextSnapshots: only update each
+  // path's baseline after its real operation succeeds, so a failure part-way
+  // through a pass never claims files that were not applied yet.
+  const snapshot = (hash: string, size: number): MirrorSnapshot => ({ hash, size });
+  const touched = new Set<string>();
+  const commit = (key: string, value?: MirrorSnapshot) => {
+    if (value) {
+      state.snapshots[key] = value;
+    } else {
+      delete state.snapshots[key];
+    }
+    touched.add(key);
+  };
+  const checkpoint = async () => {
+    if (hooks.onCheckpoint) await hooks.onCheckpoint();
+  };
   let completed = 0;
   const total = plan.operations.length;
   const report = (path: string, action: SyncActionLabel, message: string) => {
@@ -198,8 +218,8 @@ export async function executeSync(prepared: PreparedSync, hooks: SyncHooks = {})
     const key = pathKey(op.path);
     const oldBase = state.snapshots[key];
     const restoreBase = () => {
-      if (oldBase) committed[key] = oldBase;
-      else delete committed[key];
+      if (oldBase) commit(key, oldBase);
+      else commit(key, undefined);
     };
     const payload = op.payload
       ? (op.payload === 'local' ? await io.read(op.path) : (op.cachedBytes ?? await provider.read(op.path)))
@@ -208,13 +228,15 @@ export async function executeSync(prepared: PreparedSync, hooks: SyncHooks = {})
     if (op.kind === 'upload') {
       await provider.write(op.path, payload!, { overwrite: true });
       const hash = await sha256Hex(payload!);
-      committed[key] = snapshot(hash, payload!.byteLength);
+      commit(key, snapshot(hash, payload!.byteLength));
+      await checkpoint();
       summary.uploaded += 1;
       report(op.path, op.action, op.message);
     } else if (op.kind === 'download') {
       const applied = await io.writeAtomic(op.path, payload!, op.expectedLocalHash);
       if (applied) {
-        committed[key] = snapshot(op.expectedRemoteHash ?? await sha256Hex(payload!), payload!.byteLength);
+        commit(key, snapshot(op.expectedRemoteHash ?? await sha256Hex(payload!), payload!.byteLength));
+        await checkpoint();
         summary.downloaded += 1;
       } else {
         restoreBase();
@@ -224,7 +246,8 @@ export async function executeSync(prepared: PreparedSync, hooks: SyncHooks = {})
     } else if (op.kind === 'delete-local') {
       const removed = await io.remove(op.path, op.expectedLocalHash);
       if (removed) {
-        delete committed[key];
+        commit(key, undefined);
+        await checkpoint();
         summary.deleted += 1;
       } else if (op.expectedLocalHash !== null) {
         restoreBase();
@@ -233,7 +256,8 @@ export async function executeSync(prepared: PreparedSync, hooks: SyncHooks = {})
       report(op.path, op.action, op.message);
     } else if (op.kind === 'delete-remote') {
       await provider.delete(op.path);
-      delete committed[key];
+      commit(key, undefined);
+      await checkpoint();
       summary.deleted += 1;
       report(op.path, op.action, op.message);
     } else if (op.kind === 'write-local-conflict') {
@@ -248,10 +272,14 @@ export async function executeSync(prepared: PreparedSync, hooks: SyncHooks = {})
     }
   }
 
-  // Commit baseline only when the full pass completed without cancellation or conflict-copy errors.
-  state.snapshots = committed;
+  // Baseline decisions for paths without operations (e.g. clearBase in list-only mode).
+  for (const key of Object.keys(state.snapshots)) {
+    if (!touched.has(key) && !(key in plan.nextSnapshots)) delete state.snapshots[key];
+  }
   // Commit at sync completion (or the injected test clock) so mtime and remote
   // updatedAt from the just-finished pass are not mistaken for later edits.
+  // Per-file checkpoints above only persist snapshots; lastSyncedAt stays at the
+  // last full pass until this entire round completes.
   state.lastSyncedAt = prepared.clock === 'injected' ? prepared.now : Date.now();
   state.initialSyncConfirmed = true;
   state.pendingConflictNotice = summary.conflicts;

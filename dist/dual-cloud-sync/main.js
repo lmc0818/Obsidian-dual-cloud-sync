@@ -377,7 +377,10 @@ function encodeSha1HashContext(state, processedBytes) {
 var API_HOSTS = ["pan.baidu.com", "pcs.baidu.com"];
 var PAN_API = "https://pan.baidu.com/rest/2.0/xpan";
 var PCS_UPLOAD = "https://pcs.baidu.com/rest/2.0/pcs/superfile2";
-var CHUNK_SIZE = 4 * 1024 * 1024;
+var CHUNK_SIZE = 2 * 1024 * 1024;
+var API_TIMEOUT_MS = 3e4;
+var TRANSFER_TIMEOUT_MS = 12e4;
+var MAX_ATTEMPTS = 3;
 var REFRESH_MARGIN_MS = 5 * 60 * 1e3;
 var DOWNLOAD_USER_AGENT = "pan.baidu.com";
 var LIST_CONCURRENCY = 4;
@@ -393,6 +396,7 @@ var BaiduCloudProvider = class {
     this.refreshToken = options.refreshToken;
     this.tokenExpiresAt = options.tokenExpiresAt;
     this.root = normalizeBasePath(options.remoteBasePath);
+    this.retryDelayMs = options.retryDelayMs ?? 500;
   }
   async checkConnection() {
     const token = await this.ensureFreshToken();
@@ -625,11 +629,12 @@ Content-Type: application/octet-stream\r
     body.set(prefix, 0);
     body.set(chunk, prefix.byteLength);
     body.set(suffix, prefix.byteLength + chunk.byteLength);
-    const response = await this.http.request({
+    const response = await this.requestWithRetry({
       url,
       method: "POST",
       headers: { "Content-Type": `multipart/form-data; boundary=${boundary}` },
-      body
+      body,
+      timeoutMs: TRANSFER_TIMEOUT_MS
     });
     const data = this.readJson(response);
     if (data.errno !== 0 && data.errno !== void 0) {
@@ -638,36 +643,44 @@ Content-Type: application/octet-stream\r
   }
   async downloadWithRanges(url, expectedSize) {
     if (expectedSize <= CHUNK_SIZE) {
-      const response = await this.http.request({
+      const response = await this.requestWithRetry({
         url,
         method: "GET",
-        headers: { "User-Agent": DOWNLOAD_USER_AGENT }
+        headers: { "User-Agent": DOWNLOAD_USER_AGENT },
+        timeoutMs: TRANSFER_TIMEOUT_MS
       });
       if (response.status >= 200 && response.status < 300) return response.data;
       throw new Error(`\u767E\u5EA6\u4E0B\u8F7D\u5931\u8D25\uFF08HTTP ${response.status}\uFF09`);
     }
-    const first = await this.http.request({
+    const first = await this.requestWithRetry({
       url,
       method: "GET",
       headers: { "User-Agent": DOWNLOAD_USER_AGENT, Range: `bytes=0-${CHUNK_SIZE - 1}` },
-      throw: false
+      throw: false,
+      timeoutMs: TRANSFER_TIMEOUT_MS
     });
     if (first.status === 200) return first.data;
     if (first.status !== 206) throw new Error(`\u767E\u5EA6\u5206\u7247\u4E0B\u8F7D\u5931\u8D25\uFF08HTTP ${first.status}\uFF09`);
     const contentRange = first.headers["content-range"] ?? first.headers["Content-Range"];
     const total = contentRange ? Number(/\/(\d+)$/.exec(contentRange)?.[1] ?? NaN) : NaN;
     if (!Number.isSafeInteger(total) || total <= 0) {
-      const response = await this.http.request({ url, method: "GET", headers: { "User-Agent": DOWNLOAD_USER_AGENT } });
+      const response = await this.requestWithRetry({
+        url,
+        method: "GET",
+        headers: { "User-Agent": DOWNLOAD_USER_AGENT },
+        timeoutMs: TRANSFER_TIMEOUT_MS
+      });
       return response.data;
     }
     const result = new Uint8Array(total);
     result.set(first.data, 0);
     for (let offset = first.data.byteLength; offset < total; offset += CHUNK_SIZE) {
       const end = Math.min(offset + CHUNK_SIZE - 1, total - 1);
-      const part = await this.http.request({
+      const part = await this.requestWithRetry({
         url,
         method: "GET",
-        headers: { "User-Agent": DOWNLOAD_USER_AGENT, Range: `bytes=${offset}-${end}` }
+        headers: { "User-Agent": DOWNLOAD_USER_AGENT, Range: `bytes=${offset}-${end}` },
+        timeoutMs: TRANSFER_TIMEOUT_MS
       });
       if (part.status !== 206 || part.data.byteLength !== end - offset + 1) {
         throw new Error(`\u767E\u5EA6\u5206\u7247\u4E0B\u8F7D\u4E0D\u5B8C\u6574\uFF08HTTP ${part.status}\uFF09`);
@@ -713,7 +726,7 @@ Content-Type: application/octet-stream\r
   }
   get(url) {
     assertAllowedUrl(url, API_HOSTS, [".baidu.com"]);
-    return this.http.request({ url, method: "GET" });
+    return this.requestWithRetry({ url, method: "GET", timeoutMs: API_TIMEOUT_MS });
   }
   async postForm(url, values) {
     const token = await this.ensureFreshToken();
@@ -723,8 +736,33 @@ Content-Type: application/octet-stream\r
       url: withToken,
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: buildFormUrlEncoded(values)
+      body: buildFormUrlEncoded(values),
+      timeoutMs: API_TIMEOUT_MS
     });
+  }
+  /**
+   * Retry idempotent requests on timeout, network failure, or HTTP 408/429/5xx.
+   * Baidu business errno values (auth, quota, invalid path, ...) are parsed by
+   * callers after a valid JSON response and are never retried here.
+   */
+  async requestWithRetry(request) {
+    let lastError;
+    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
+      try {
+        const response = await this.http.request(request);
+        if (isRetryableStatus(response.status)) {
+          lastError = new Error(`\u767E\u5EA6\u8BF7\u6C42\u5931\u8D25\uFF08HTTP ${response.status} \xB7 ${describeEndpoint(request.url)}\uFF09`);
+          if (attempt === MAX_ATTEMPTS - 1) throw lastError;
+        } else {
+          return response;
+        }
+      } catch (error) {
+        if (!isTransientTransferError(error) || attempt === MAX_ATTEMPTS - 1) throw error;
+        lastError = error;
+      }
+      if (this.retryDelayMs > 0) await delay(this.retryDelayMs * (attempt + 1));
+    }
+    throw lastError instanceof Error ? lastError : new Error(`\u767E\u5EA6\u8BF7\u6C42\u5931\u8D25 \xB7 ${describeEndpoint(request.url)}`);
   }
   readJson(response) {
     let text = "";
@@ -787,6 +825,24 @@ function normalizeBasePath(input) {
 function parentOf(path) {
   const index = path.lastIndexOf("/");
   return index <= 0 ? "/" : path.slice(0, index);
+}
+function isRetryableStatus(status) {
+  return status === 408 || status === 429 || status >= 500;
+}
+function isTransientTransferError(error) {
+  const text = error instanceof Error ? error.message : String(error);
+  return /请求超时|网络请求失败|ECONNRESET|ECONNREFUSED|ETIMEDOUT|socket hang up/i.test(text) || /HTTP (408|429|5\d\d)|status code (408|429|5\d\d)/.test(text);
+}
+function describeEndpoint(raw) {
+  try {
+    const url = new URL(raw);
+    return `${url.hostname}${url.pathname}`;
+  } catch {
+    return raw.slice(0, 120);
+  }
+}
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 // src/cloud-action-modal.ts
@@ -1476,7 +1532,7 @@ var QuarkCloudProvider = class {
         url = firstString(match?.download_url, match?.url, envelope.download_url);
         if (!url) {
           lastReason = records.length === 0 ? `\u54CD\u5E94\u4E2D\u65E0\u6587\u4EF6\u6761\u76EE\uFF08keys: ${Object.keys(envelope).slice(0, 8).join(",") || "\u6570\u7EC4\u7A7A"}\uFF09` : `\u6761\u76EE ${entry.fid} \u7F3A\u5C11 download_url`;
-          if (attempt < 2) await delay(250 * (attempt + 1));
+          if (attempt < 2) await delay2(250 * (attempt + 1));
           continue;
         }
         this.downloadUrlCache.set(entry.fid, { url, expiresAt: Date.now() + 6e4 });
@@ -1498,14 +1554,14 @@ var QuarkCloudProvider = class {
       } catch (error) {
         if (attempt === 2) throw error;
         lastReason = error instanceof Error ? error.message : String(error);
-        await delay(250 * (attempt + 1));
+        await delay2(250 * (attempt + 1));
         continue;
       }
       if (response.status === 401 || response.status === 403) {
         this.downloadUrlCache.delete(entry.fid);
         if (response.status === 403 && attempt < 2) {
           lastReason = "\u4E0B\u8F7D\u94FE\u63A5\u8FD4\u56DE HTTP 403";
-          await delay(250 * (attempt + 1));
+          await delay2(250 * (attempt + 1));
           continue;
         }
         throw new QuarkAuthenticationError(response.status);
@@ -1719,7 +1775,7 @@ var QuarkCloudProvider = class {
         }
         return;
       }
-      if (attempt < 5) await delay(400 * (attempt + 1));
+      if (attempt < 5) await delay2(400 * (attempt + 1));
     }
     throw new Error(`\u5938\u514B\u5C1A\u672A\u786E\u8BA4\u6587\u4EF6\u4E0A\u4F20\u5B8C\u6210\uFF1A${name}`);
   }
@@ -1866,7 +1922,7 @@ var QuarkCloudProvider = class {
         lastError = error;
       }
       if (url.pathname.endsWith("/file/sort")) this.throttleListing();
-      await delay(this.retryDelayMs * (attempt + 1));
+      await delay2(this.retryDelayMs * (attempt + 1));
     }
     if (!response) throw lastError ?? new Error(`\u5938\u514B\u8BF7\u6C42\u5931\u8D25 \xB7 ${url.hostname}${url.pathname}`);
     if (response.status === 401 || response.status === 403) throw new QuarkAuthenticationError(response.status);
@@ -2055,7 +2111,7 @@ function positiveNumber(value) {
 function isFinished(value) {
   return value.finish === true || value.finish === 1 || value.finish === "1" || value.finish === "true";
 }
-function delay(ms) {
+function delay2(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
@@ -5452,7 +5508,7 @@ async function conflictTag(seed) {
 
 // src/sync-engine.ts
 var SyncCancelledError = class extends Error {
-  constructor(message = "\u540C\u6B65\u5DF2\u505C\u6B62\uFF0C\u672C\u6B21\u540C\u6B65\u57FA\u7EBF\u672A\u63D0\u4EA4") {
+  constructor(message = "\u540C\u6B65\u5DF2\u505C\u6B62\uFF0C\u5DF2\u5B8C\u6210\u6587\u4EF6\u7684\u8FDB\u5EA6\u5DF2\u4FDD\u5B58\uFF0C\u4E0B\u6B21\u540C\u6B65\u5C06\u4ECE\u6B64\u7EE7\u7EED") {
     super(message);
     this.name = "SyncCancelledError";
   }
@@ -5547,8 +5603,19 @@ async function executeSync(prepared, hooks = {}) {
     summary.durationMs = Date.now() - prepared.startedAt;
     return summary;
   }
-  const committed = { ...plan.nextSnapshots };
   const snapshot = (hash, size) => ({ hash, size });
+  const touched = /* @__PURE__ */ new Set();
+  const commit = (key, value) => {
+    if (value) {
+      state.snapshots[key] = value;
+    } else {
+      delete state.snapshots[key];
+    }
+    touched.add(key);
+  };
+  const checkpoint = async () => {
+    if (hooks.onCheckpoint) await hooks.onCheckpoint();
+  };
   let completed = 0;
   const total = plan.operations.length;
   const report = (path, action, message) => {
@@ -5560,20 +5627,22 @@ async function executeSync(prepared, hooks = {}) {
     const key = pathKey(op.path);
     const oldBase = state.snapshots[key];
     const restoreBase = () => {
-      if (oldBase) committed[key] = oldBase;
-      else delete committed[key];
+      if (oldBase) commit(key, oldBase);
+      else commit(key, void 0);
     };
     const payload = op.payload ? op.payload === "local" ? await io.read(op.path) : op.cachedBytes ?? await provider.read(op.path) : void 0;
     if (op.kind === "upload") {
       await provider.write(op.path, payload, { overwrite: true });
       const hash = await sha256Hex(payload);
-      committed[key] = snapshot(hash, payload.byteLength);
+      commit(key, snapshot(hash, payload.byteLength));
+      await checkpoint();
       summary.uploaded += 1;
       report(op.path, op.action, op.message);
     } else if (op.kind === "download") {
       const applied = await io.writeAtomic(op.path, payload, op.expectedLocalHash);
       if (applied) {
-        committed[key] = snapshot(op.expectedRemoteHash ?? await sha256Hex(payload), payload.byteLength);
+        commit(key, snapshot(op.expectedRemoteHash ?? await sha256Hex(payload), payload.byteLength));
+        await checkpoint();
         summary.downloaded += 1;
       } else {
         restoreBase();
@@ -5583,7 +5652,8 @@ async function executeSync(prepared, hooks = {}) {
     } else if (op.kind === "delete-local") {
       const removed = await io.remove(op.path, op.expectedLocalHash);
       if (removed) {
-        delete committed[key];
+        commit(key, void 0);
+        await checkpoint();
         summary.deleted += 1;
       } else if (op.expectedLocalHash !== null) {
         restoreBase();
@@ -5592,7 +5662,8 @@ async function executeSync(prepared, hooks = {}) {
       report(op.path, op.action, op.message);
     } else if (op.kind === "delete-remote") {
       await provider.delete(op.path);
-      delete committed[key];
+      commit(key, void 0);
+      await checkpoint();
       summary.deleted += 1;
       report(op.path, op.action, op.message);
     } else if (op.kind === "write-local-conflict") {
@@ -5606,7 +5677,9 @@ async function executeSync(prepared, hooks = {}) {
       report(op.targetPath, op.action, op.message);
     }
   }
-  state.snapshots = committed;
+  for (const key of Object.keys(state.snapshots)) {
+    if (!touched.has(key) && !(key in plan.nextSnapshots)) delete state.snapshots[key];
+  }
   state.lastSyncedAt = prepared.clock === "injected" ? prepared.now : Date.now();
   state.initialSyncConfirmed = true;
   state.pendingConflictNotice = summary.conflicts;
@@ -6288,6 +6361,30 @@ var DualCloudSyncPlugin = class extends import_obsidian6.Plugin {
   async saveSettings() {
     await this.saveData(this.settings);
   }
+  /**
+   * Per-file baseline checkpoints are persisted with a 1s throttle so a large
+   * pass does not rewrite data.json for every single file. `flush()` guarantees
+   * the last completed file is saved when sync ends, fails, or is cancelled.
+   */
+  createCheckpointWriter() {
+    let lastWrite = 0;
+    let pending = false;
+    let writing = Promise.resolve();
+    const flush = async () => {
+      if (!pending) return writing;
+      pending = false;
+      lastWrite = Date.now();
+      writing = writing.catch(() => void 0).then(() => this.saveSettings());
+      return writing;
+    };
+    return {
+      onCheckpoint: async () => {
+        pending = true;
+        if (Date.now() - lastWrite >= 1e3) await flush();
+      },
+      flush
+    };
+  }
   /** Move any plaintext credentials from older versions into SecretStorage. */
   migrateLegacySecrets() {
     const legacy = this.settings;
@@ -6540,6 +6637,7 @@ var DualCloudSyncPlugin = class extends import_obsidian6.Plugin {
     if (!this.syncStatusBar) return;
     const progressNotice = new SyncProgressNotice(this.syncStatusBar);
     progressNotice.show("\u7B49\u5F85\u786E\u8BA4\u540C\u6B65\u2026");
+    const checkpoint = this.createCheckpointWriter();
     try {
       await runInteractiveSync({
         app: this.app,
@@ -6580,13 +6678,15 @@ var DualCloudSyncPlugin = class extends import_obsidian6.Plugin {
             onApply: (progress) => {
               hooks.onApply?.(progress);
               progressNotice.updateApply(progress);
-            }
+            },
+            onCheckpoint: checkpoint.onCheckpoint
           };
           this.applyingRemote = true;
           try {
             return await executeSync(prepared, tracked);
           } finally {
             this.applyingRemote = false;
+            await checkpoint.flush();
           }
         },
         onFinish: async (summary, mode, thisTimeOnly) => {
@@ -6603,12 +6703,14 @@ var DualCloudSyncPlugin = class extends import_obsidian6.Plugin {
         onError: async (error) => {
           const text = error instanceof Error ? error.message : String(error);
           this.appendLog(providerId, "error", `\u540C\u6B65\u5931\u8D25\uFF1A${text}`);
-          new import_obsidian6.Notice(`\u540C\u6B65\u5931\u8D25\uFF1A${text}`);
+          new import_obsidian6.Notice(`\u540C\u6B65\u5931\u8D25\uFF1A${text}\uFF1B\u5DF2\u5B8C\u6210\u6587\u4EF6\u7684\u8FDB\u5EA6\u5DF2\u4FDD\u5B58\uFF0C\u4E0B\u6B21\u540C\u6B65\u5C06\u4ECE\u6B64\u7EE7\u7EED`);
+          await checkpoint.flush();
           await this.saveSettings();
         },
         onCancelled: async () => {
-          this.appendLog(providerId, "warn", "\u540C\u6B65\u5DF2\u7531\u7528\u6237\u505C\u6B62\uFF0C\u672C\u6B21\u672A\u63D0\u4EA4\u540C\u6B65\u57FA\u7EBF");
-          new import_obsidian6.Notice("\u5DF2\u505C\u6B62\u540C\u6B65\uFF0C\u672A\u63D0\u4EA4\u672C\u6B21\u540C\u6B65\u57FA\u7EBF");
+          this.appendLog(providerId, "warn", "\u540C\u6B65\u5DF2\u7531\u7528\u6237\u505C\u6B62\uFF0C\u5DF2\u5B8C\u6210\u6587\u4EF6\u7684\u8FDB\u5EA6\u5DF2\u4FDD\u5B58\uFF0C\u4E0B\u6B21\u540C\u6B65\u5C06\u4ECE\u6B64\u7EE7\u7EED");
+          new import_obsidian6.Notice("\u5DF2\u505C\u6B62\u540C\u6B65\uFF0C\u5DF2\u5B8C\u6210\u6587\u4EF6\u7684\u8FDB\u5EA6\u5DF2\u4FDD\u5B58\uFF0C\u4E0B\u6B21\u540C\u6B65\u5C06\u4ECE\u6B64\u7EE7\u7EED");
+          await checkpoint.flush();
           await this.saveSettings();
         }
       }, (session) => {
@@ -6616,6 +6718,7 @@ var DualCloudSyncPlugin = class extends import_obsidian6.Plugin {
         this.updateRibbonTooltip(true);
       });
     } finally {
+      await checkpoint.flush();
       progressNotice.hide();
       this.activeSyncSession = null;
       this.updateRibbonTooltip(false);
@@ -6626,11 +6729,16 @@ var DualCloudSyncPlugin = class extends import_obsidian6.Plugin {
       const provider = this.createProvider(providerId);
       await provider.ensureRoot();
       this.applyingRemote = true;
+      const checkpoint = this.createCheckpointWriter();
       let summary;
       try {
-        summary = await runSync(this.engineBase(providerId, this.settings.syncMode, provider));
+        summary = await runSync({
+          ...this.engineBase(providerId, this.settings.syncMode, provider),
+          onCheckpoint: checkpoint.onCheckpoint
+        });
       } finally {
         this.applyingRemote = false;
+        await checkpoint.flush();
       }
       this.reportSyncResult(providerId, summary, this.settings.syncMode, false);
     } catch (error) {

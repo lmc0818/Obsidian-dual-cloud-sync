@@ -12,16 +12,16 @@ class MockHttp implements HttpRequester {
   async request(request: HttpRequest): Promise<HttpResponse> {
     this.requests.push(request);
     const result = this.handler(request);
-    const text = typeof result.body === 'string' ? result.body : JSON.stringify(result.body);
-    const data = request.responseKind === 'arraybuffer'
-      ? new TextEncoder().encode(text)
-      : new TextEncoder().encode(text);
+    const data = result.body instanceof Uint8Array
+      ? result.body
+      : new TextEncoder().encode(typeof result.body === 'string' ? result.body : JSON.stringify(result.body));
+    const text = () => new TextDecoder().decode(data);
     return {
       status: result.status ?? 200,
       headers: result.headers ?? {},
       data,
-      text: () => text,
-      json: () => JSON.parse(text) as unknown,
+      text,
+      json: () => JSON.parse(text()) as unknown,
     };
   }
 }
@@ -224,4 +224,79 @@ test('ensureRoot explains errno 20020 when root does not match the registered ap
       && error.message.includes('20020')
       && error.message.includes('应用名称'),
   );
+});
+
+test('superfile2 chunk upload uses 120s timeout and retries timeouts/5xx but not business errno', async () => {
+  let chunks = 0;
+  const http = new MockHttp((request) => {
+    if (request.url.includes('method=precreate')) {
+      return { body: { errno: 0, return_type: 1, uploadid: 'u-2', block_list: [0] } };
+    }
+    if (request.url.includes('pcs.baidu.com')) {
+      chunks += 1;
+      if (chunks === 1) throw new Error('网络请求失败（POST pcs.baidu.com/rest/2.0/pcs/superfile2）：请求超时（120 秒）');
+      if (chunks === 2) return { status: 502, body: '<html>bad gateway</html>' };
+      return { body: { errno: 0 } };
+    }
+    if (request.url.includes('method=create')) return { body: { errno: 0, fs_id: 100 } };
+    throw new Error(`unexpected request: ${request.url}`);
+  });
+  const provider = new BaiduCloudProvider(http, providerOptions({ retryDelayMs: 0 }));
+  await provider.write('notes/a.md', enc('chunk retry test'));
+  assert.equal(chunks, 3, 'transient timeout and 502 are retried');
+  for (const request of http.requests.filter((r) => r.url.includes('pcs.baidu.com'))) {
+    assert.equal(request.timeoutMs, 120_000, 'superfile2 chunks need a longer timeout');
+  }
+
+  let errnoChunks = 0;
+  const failing = new MockHttp((request) => {
+    if (request.url.includes('method=precreate')) {
+      return { body: { errno: 0, return_type: 1, uploadid: 'u-3', block_list: [0] } };
+    }
+    if (request.url.includes('pcs.baidu.com')) {
+      errnoChunks += 1;
+      return { body: { errno: 31045 } };
+    }
+    throw new Error(`unexpected request: ${request.url}`);
+  });
+  await assert.rejects(
+    () => new BaiduCloudProvider(failing, providerOptions({ retryDelayMs: 0 })).write('notes/a.md', enc('x')),
+    /31045/,
+  );
+  assert.equal(errnoChunks, 1, 'Baidu business errno must not be retried');
+});
+
+test('superfile2 ranged download uses 120s timeout and retries transient HTTP errors', async () => {
+  const root = '/apps/obsidian-dual-sync';
+  const dlink = 'https://d.pcs.baidu.com/file/big?fid=9';
+  const big = new Uint8Array(2 * 1024 * 1024 + 5);
+  big.fill(7);
+  let rangeCalls = 0;
+  const http = new MockHttp((request) => {
+    if (request.url.includes('method=list')) {
+      return { body: { errno: 0, list: [{ fs_id: 9, path: `${root}/notes/big.bin`, size: big.byteLength, isdir: 0 }] } };
+    }
+    if (request.url.includes('method=filemetas')) return { body: { errno: 0, list: [{ fs_id: 9, dlink }] } };
+    if (request.url.startsWith(dlink)) {
+      rangeCalls += 1;
+      if (rangeCalls === 1) return { status: 503, body: 'service unavailable' };
+      const match = /bytes=(\d+)-(\d+)/.exec(request.headers?.Range ?? '');
+      const start = match ? Number(match[1]) : 0;
+      const end = match ? Math.min(Number(match[2]), big.byteLength - 1) : big.byteLength - 1;
+      return {
+        status: 206,
+        headers: { 'content-range': `bytes ${start}-${end}/${big.byteLength}` },
+        body: big.subarray(start, end + 1),
+      };
+    }
+    throw new Error(`unexpected request: ${request.url}`);
+  });
+  const provider = new BaiduCloudProvider(http, providerOptions({ retryDelayMs: 0 }));
+  const downloaded = await provider.read('notes/big.bin');
+  assert.equal(downloaded.byteLength, big.byteLength);
+  assert.deepEqual([...downloaded], [...big]);
+  assert.equal(rangeCalls, 3, 'first range 503 is retried, then two ranges complete the file');
+  for (const request of http.requests.filter((r) => r.url.startsWith(dlink))) {
+    assert.equal(request.timeoutMs, 120_000);
+  }
 });

@@ -4,6 +4,8 @@ import type {
   AccountInfo,
   CloudObject,
   CloudProvider,
+  HttpRequest,
+  HttpResponse,
   HttpRequester,
 } from '../types.ts';
 import { BaiduAuthenticationError, refreshBaiduToken } from './auth.ts';
@@ -11,7 +13,10 @@ import { BaiduAuthenticationError, refreshBaiduToken } from './auth.ts';
 const API_HOSTS = ['pan.baidu.com', 'pcs.baidu.com'];
 const PAN_API = 'https://pan.baidu.com/rest/2.0/xpan';
 const PCS_UPLOAD = 'https://pcs.baidu.com/rest/2.0/pcs/superfile2';
-const CHUNK_SIZE = 4 * 1024 * 1024;
+const CHUNK_SIZE = 2 * 1024 * 1024;
+const API_TIMEOUT_MS = 30_000;
+const TRANSFER_TIMEOUT_MS = 120_000;
+const MAX_ATTEMPTS = 3;
 const REFRESH_MARGIN_MS = 5 * 60 * 1000;
 const DOWNLOAD_USER_AGENT = 'pan.baidu.com';
 const LIST_CONCURRENCY = 4;
@@ -35,6 +40,8 @@ export interface BaiduClientOptions {
   onTokenRefreshed?: (tokens: { accessToken: string; refreshToken: string; expiresAt: number }) => Promise<void>;
   /** Progress callback during recursive directory listing. */
   onListProgress?: (files: number, directories: number) => void;
+  /** Base delay for transient retry backoff; tests may set 0. */
+  retryDelayMs?: number;
 }
 
 export class BaiduCloudProvider implements CloudProvider {
@@ -45,6 +52,7 @@ export class BaiduCloudProvider implements CloudProvider {
   private refreshToken: string;
   private tokenExpiresAt: number;
   private readonly root: string;
+  private readonly retryDelayMs: number;
   private refreshChain: Promise<string> = Promise.resolve('');
 
   constructor(
@@ -57,6 +65,7 @@ export class BaiduCloudProvider implements CloudProvider {
     this.refreshToken = options.refreshToken;
     this.tokenExpiresAt = options.tokenExpiresAt;
     this.root = normalizeBasePath(options.remoteBasePath);
+    this.retryDelayMs = options.retryDelayMs ?? 500;
   }
 
   async checkConnection(): Promise<AccountInfo> {
@@ -310,11 +319,12 @@ export class BaiduCloudProvider implements CloudProvider {
     body.set(prefix, 0);
     body.set(chunk, prefix.byteLength);
     body.set(suffix, prefix.byteLength + chunk.byteLength);
-    const response = await this.http.request({
+    const response = await this.requestWithRetry({
       url,
       method: 'POST',
       headers: { 'Content-Type': `multipart/form-data; boundary=${boundary}` },
       body,
+      timeoutMs: TRANSFER_TIMEOUT_MS,
     });
     const data = this.readJson(response);
     if (data.errno !== 0 && data.errno !== undefined) {
@@ -324,36 +334,41 @@ export class BaiduCloudProvider implements CloudProvider {
 
   private async downloadWithRanges(url: string, expectedSize: number): Promise<Uint8Array> {
     if (expectedSize <= CHUNK_SIZE) {
-      const response = await this.http.request({
+      const response = await this.requestWithRetry({
         url,
         method: 'GET',
         headers: { 'User-Agent': DOWNLOAD_USER_AGENT },
+        timeoutMs: TRANSFER_TIMEOUT_MS,
       });
       if (response.status >= 200 && response.status < 300) return response.data;
       throw new Error(`百度下载失败（HTTP ${response.status}）`);
     }
-    const first = await this.http.request({
+    const first = await this.requestWithRetry({
       url,
       method: 'GET',
       headers: { 'User-Agent': DOWNLOAD_USER_AGENT, Range: `bytes=0-${CHUNK_SIZE - 1}` },
       throw: false,
+      timeoutMs: TRANSFER_TIMEOUT_MS,
     });
     if (first.status === 200) return first.data;
     if (first.status !== 206) throw new Error(`百度分片下载失败（HTTP ${first.status}）`);
     const contentRange = first.headers['content-range'] ?? first.headers['Content-Range'];
     const total = contentRange ? Number(/\/(\d+)$/.exec(contentRange)?.[1] ?? NaN) : NaN;
     if (!Number.isSafeInteger(total) || total <= 0) {
-      const response = await this.http.request({ url, method: 'GET', headers: { 'User-Agent': DOWNLOAD_USER_AGENT } });
+      const response = await this.requestWithRetry({
+        url, method: 'GET', headers: { 'User-Agent': DOWNLOAD_USER_AGENT }, timeoutMs: TRANSFER_TIMEOUT_MS,
+      });
       return response.data;
     }
     const result = new Uint8Array(total);
     result.set(first.data, 0);
     for (let offset = first.data.byteLength; offset < total; offset += CHUNK_SIZE) {
       const end = Math.min(offset + CHUNK_SIZE - 1, total - 1);
-      const part = await this.http.request({
+      const part = await this.requestWithRetry({
         url,
         method: 'GET',
         headers: { 'User-Agent': DOWNLOAD_USER_AGENT, Range: `bytes=${offset}-${end}` },
+        timeoutMs: TRANSFER_TIMEOUT_MS,
       });
       if (part.status !== 206 || part.data.byteLength !== end - offset + 1) {
         throw new Error(`百度分片下载不完整（HTTP ${part.status}）`);
@@ -402,19 +417,47 @@ export class BaiduCloudProvider implements CloudProvider {
 
   private get(url: string) {
     assertAllowedUrl(url, API_HOSTS, ['.baidu.com']);
-    return this.http.request({ url, method: 'GET' });
+    return this.requestWithRetry({ url, method: 'GET', timeoutMs: API_TIMEOUT_MS });
   }
 
   private async postForm(url: string, values: Record<string, string>) {
     const token = await this.ensureFreshToken();
     const withToken = `${url}${url.includes('?') ? '&' : '?'}access_token=${encodeURIComponent(token)}`;
     assertAllowedUrl(withToken, API_HOSTS, ['.baidu.com']);
+    // Non-idempotent metadata POSTs are not retried; superfile2 chunk uploads
+    // use requestWithRetry explicitly because they are idempotent per partseq.
     return this.http.request({
       url: withToken,
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: buildFormUrlEncoded(values),
+      timeoutMs: API_TIMEOUT_MS,
     });
+  }
+
+  /**
+   * Retry idempotent requests on timeout, network failure, or HTTP 408/429/5xx.
+   * Baidu business errno values (auth, quota, invalid path, ...) are parsed by
+   * callers after a valid JSON response and are never retried here.
+   */
+  private async requestWithRetry(request: HttpRequest): Promise<HttpResponse> {
+    let lastError: unknown;
+    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
+      try {
+        const response = await this.http.request(request);
+        if (isRetryableStatus(response.status)) {
+          lastError = new Error(`百度请求失败（HTTP ${response.status} · ${describeEndpoint(request.url)}）`);
+          if (attempt === MAX_ATTEMPTS - 1) throw lastError;
+        } else {
+          return response;
+        }
+      } catch (error) {
+        if (!isTransientTransferError(error) || attempt === MAX_ATTEMPTS - 1) throw error;
+        lastError = error;
+      }
+      if (this.retryDelayMs > 0) await delay(this.retryDelayMs * (attempt + 1));
+    }
+    throw lastError instanceof Error ? lastError : new Error(`百度请求失败 · ${describeEndpoint(request.url)}`);
   }
 
   private readJson(response: { status?: number; text(): string }): Record<string, unknown> {
@@ -489,4 +532,27 @@ export function normalizeBasePath(input: string): string {
 function parentOf(path: string): string {
   const index = path.lastIndexOf('/');
   return index <= 0 ? '/' : path.slice(0, index);
+}
+
+function isRetryableStatus(status: number): boolean {
+  return status === 408 || status === 429 || status >= 500;
+}
+
+function isTransientTransferError(error: unknown): boolean {
+  const text = error instanceof Error ? error.message : String(error);
+  return /请求超时|网络请求失败|ECONNRESET|ECONNREFUSED|ETIMEDOUT|socket hang up/i.test(text)
+    || /HTTP (408|429|5\d\d)|status code (408|429|5\d\d)/.test(text);
+}
+
+function describeEndpoint(raw: string): string {
+  try {
+    const url = new URL(raw);
+    return `${url.hostname}${url.pathname}`;
+  } catch {
+    return raw.slice(0, 120);
+  }
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }

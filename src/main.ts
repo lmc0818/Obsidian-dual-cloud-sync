@@ -288,6 +288,31 @@ export default class DualCloudSyncPlugin extends Plugin {
     await this.saveData(this.settings);
   }
 
+  /**
+   * Per-file baseline checkpoints are persisted with a 1s throttle so a large
+   * pass does not rewrite data.json for every single file. `flush()` guarantees
+   * the last completed file is saved when sync ends, fails, or is cancelled.
+   */
+  private createCheckpointWriter(): { onCheckpoint: () => Promise<void>; flush: () => Promise<void> } {
+    let lastWrite = 0;
+    let pending = false;
+    let writing: Promise<void> = Promise.resolve();
+    const flush = async (): Promise<void> => {
+      if (!pending) return writing;
+      pending = false;
+      lastWrite = Date.now();
+      writing = writing.catch(() => undefined).then(() => this.saveSettings());
+      return writing;
+    };
+    return {
+      onCheckpoint: async () => {
+        pending = true;
+        if (Date.now() - lastWrite >= 1000) await flush();
+      },
+      flush,
+    };
+  }
+
   /** Move any plaintext credentials from older versions into SecretStorage. */
   private migrateLegacySecrets(): void {
     const legacy = this.settings as DualCloudSettings & {
@@ -580,6 +605,7 @@ export default class DualCloudSyncPlugin extends Plugin {
     if (!this.syncStatusBar) return;
     const progressNotice = new SyncProgressNotice(this.syncStatusBar);
     progressNotice.show('等待确认同步…');
+    const checkpoint = this.createCheckpointWriter();
     try {
       await runInteractiveSync({
         app: this.app,
@@ -621,12 +647,14 @@ export default class DualCloudSyncPlugin extends Plugin {
               hooks.onApply?.(progress);
               progressNotice.updateApply(progress);
             },
+            onCheckpoint: checkpoint.onCheckpoint,
           };
           this.applyingRemote = true;
           try {
             return await executeSync(prepared, tracked);
           } finally {
             this.applyingRemote = false;
+            await checkpoint.flush();
           }
         },
         onFinish: async (summary, mode, thisTimeOnly) => {
@@ -643,12 +671,14 @@ export default class DualCloudSyncPlugin extends Plugin {
         onError: async (error) => {
           const text = error instanceof Error ? error.message : String(error);
           this.appendLog(providerId, 'error', `同步失败：${text}`);
-          new Notice(`同步失败：${text}`);
+          new Notice(`同步失败：${text}；已完成文件的进度已保存，下次同步将从此继续`);
+          await checkpoint.flush();
           await this.saveSettings();
         },
         onCancelled: async () => {
-          this.appendLog(providerId, 'warn', '同步已由用户停止，本次未提交同步基线');
-          new Notice('已停止同步，未提交本次同步基线');
+          this.appendLog(providerId, 'warn', '同步已由用户停止，已完成文件的进度已保存，下次同步将从此继续');
+          new Notice('已停止同步，已完成文件的进度已保存，下次同步将从此继续');
+          await checkpoint.flush();
           await this.saveSettings();
         },
       }, (session) => {
@@ -656,6 +686,7 @@ export default class DualCloudSyncPlugin extends Plugin {
         this.updateRibbonTooltip(true);
       });
     } finally {
+      await checkpoint.flush();
       progressNotice.hide();
       this.activeSyncSession = null;
       this.updateRibbonTooltip(false);
@@ -667,11 +698,16 @@ export default class DualCloudSyncPlugin extends Plugin {
       const provider = this.createProvider(providerId);
       await provider.ensureRoot();
       this.applyingRemote = true;
+      const checkpoint = this.createCheckpointWriter();
       let summary: SyncSummary;
       try {
-        summary = await runSync(this.engineBase(providerId, this.settings.syncMode, provider));
+        summary = await runSync({
+          ...this.engineBase(providerId, this.settings.syncMode, provider),
+          onCheckpoint: checkpoint.onCheckpoint,
+        });
       } finally {
         this.applyingRemote = false;
+        await checkpoint.flush();
       }
       this.reportSyncResult(providerId, summary, this.settings.syncMode, false);
     } catch (error) {

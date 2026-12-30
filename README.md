@@ -3,6 +3,8 @@
 [![最新版本](https://img.shields.io/github/v/release/lmc0818/Obsidian-dual-cloud-sync)](https://github.com/lmc0818/Obsidian-dual-cloud-sync/releases)
 [![许可证](https://img.shields.io/github/license/lmc0818/Obsidian-dual-cloud-sync)](./LICENSE)
 
+**作者：AILMT**
+
 Obsidian 双云同步插件，可自由切换 **百度网盘（官方 OpenAPI）** 与 **夸克网盘（Web API）**。云端保存**真实目录与文件**，脱离 Obsidian 也可直接在网盘客户端浏览、下载和编辑；同时提供「先读清单、按需下载」模式以控制本地拉取量。
 
 ## 核心特性
@@ -20,7 +22,7 @@ Obsidian 双云同步插件，可自由切换 **百度网盘（官方 OpenAPI）
 
 ### 方式一：从 GitHub Releases 安装（推荐）
 
-1. 打开 [Releases](https://github.com/lmc0818/Obsidian-dual-cloud-sync/releases)，下载最新版本（当前 [v0.4.18](https://github.com/lmc0818/Obsidian-dual-cloud-sync/releases/tag/v0.4.18)）附件中的 `main.js`、`manifest.json`、`styles.css`。
+1. 打开 [Releases](https://github.com/lmc0818/Obsidian-dual-cloud-sync/releases)，下载最新版本（当前 [v0.4.19](https://github.com/lmc0818/Obsidian-dual-cloud-sync/releases/tag/v0.4.19)）附件中的 `main.js`、`manifest.json`、`styles.css`。
 2. 放到 `<你的 Vault>/.obsidian/plugins/dual-cloud-sync/`（目录不存在则新建）。
 3. 在 Obsidian 中打开「设置 → 第三方插件」，点击「重新扫描插件」并启用 **Dual Cloud Sync**。
 

@@ -130,7 +130,7 @@ export class QuarkCloudProvider implements CloudProvider {
     const visited = new Set<string>();
     const result: CloudObject[] = [];
     let directories = 0;
-    const tolerant = options.tolerant ?? false;
+    const tolerant = options.tolerant ?? true;
     while (queue.length > 0) {
       const batch: Array<{ fid: string; prefix: string }> = [];
       while (batch.length < LIST_CONCURRENCY && queue.length > 0) {
@@ -501,6 +501,7 @@ export class QuarkCloudProvider implements CloudProvider {
     const seen = new Set<string>();
     let expectedTotal: number | undefined;
     let pageSize = PAGE_SIZE;
+    let stalePages = 0;
     for (let page = 1; page <= MAX_PAGES; page += 1) {
       const data = asRecord(await this.api(`${DRIVE_API}/file/sort`, 'GET', {
         pdir_fid: parentId,
@@ -518,7 +519,7 @@ export class QuarkCloudProvider implements CloudProvider {
       if (total === undefined) throw new Error('夸克未返回有效目录总数');
       if (expectedTotal === undefined) expectedTotal = total;
       else if (expectedTotal !== total) throw new Error('夸克目录在分页期间发生变化，已暂停同步');
-      if (list.length > pageSize || entries.length + list.length > total) {
+      if (list.length > pageSize) {
         throw new Error('夸克分页数据不一致，已暂停同步');
       }
       // Some Quark endpoints cap _size below the requested value; adopt the effective page size.
@@ -526,13 +527,24 @@ export class QuarkCloudProvider implements CloudProvider {
         if (list.length === 0) throw new Error('夸克分页提前结束，已暂停同步');
         pageSize = list.length;
       }
+      let duplicates = 0;
       for (const raw of list) {
         const entry = normalizeEntry(raw);
-        if (seen.has(entry.fid)) throw new Error('夸克分页返回重复文件编号，已暂停同步');
+        if (seen.has(entry.fid)) {
+          duplicates += 1;
+          continue;
+        }
         seen.add(entry.fid);
         entries.push(entry);
       }
-      if (entries.length === total) return entries;
+      if (entries.length > total) throw new Error('夸克分页数据不一致，已暂停同步');
+      if (duplicates === list.length) {
+        stalePages += 1;
+        if (stalePages >= 3) throw new Error('夸克分页返回重复文件编号，已暂停同步');
+      } else {
+        stalePages = 0;
+      }
+      if (seen.size === total) return entries;
       if (list.length === 0) throw new Error('夸克分页提前结束，已暂停同步');
     }
     throw new Error('夸克目录超过分页安全上限，已暂停同步');

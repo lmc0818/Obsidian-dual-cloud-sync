@@ -117,6 +117,51 @@ test('Quark tolerant listing retries when a directory changes during pagination'
   assert.ok(rootCalls >= 2, 'tolerant mode should retry the unstable directory');
 });
 
+test('Quark sync listing deduplicates overlapping pages instead of aborting', async () => {
+  const http = new AsyncMockHttp((request) => {
+    const url = new URL(request.url);
+    if (url.pathname.endsWith('/file') && request.method === 'POST') return { body: ok({ fid: 'root-fid' }) };
+    if (url.pathname.endsWith('/file/sort')) {
+      if (url.searchParams.get('pdir_fid') === '0') return { body: ok({ total: 0, list: [] }) };
+      const page = Number(url.searchParams.get('_page'));
+      if (page === 1) {
+        return { body: ok({ total: 3, list: [
+          { fid: 'f-1', file_name: 'a.md', dir: 0, size: 1 },
+          { fid: 'f-2', file_name: 'b.md', dir: 0, size: 1 },
+        ] }) };
+      }
+      return { body: ok({ total: 3, list: [
+        { fid: 'f-2', file_name: 'b.md', dir: 0, size: 1 },
+        { fid: 'f-3', file_name: 'c.md', dir: 0, size: 1 },
+      ] }) };
+    }
+    throw new Error(`unexpected request ${request.url}`);
+  });
+  const provider = new QuarkCloudProvider(http, quarkOptions());
+  assert.deepEqual((await provider.listAll()).map((f) => f.path), ['a.md', 'b.md', 'c.md']);
+});
+
+test('Quark sync listing retries transient pagination changes by default', async () => {
+  let calls = 0;
+  const http = new AsyncMockHttp((request) => {
+    const url = new URL(request.url);
+    if (url.pathname.endsWith('/file') && request.method === 'POST') return { body: ok({ fid: 'root-fid' }) };
+    if (url.pathname.endsWith('/file/sort')) {
+      if (url.searchParams.get('pdir_fid') === '0') return { body: ok({ total: 0, list: [] }) };
+      calls += 1;
+      if (calls === 1) return { body: ok({ total: 3, list: [{ fid: 'f-1', file_name: 'a.md', dir: 0, size: 1 }] }) };
+      return { body: ok({ total: 2, list: [
+        { fid: 'f-1', file_name: 'a.md', dir: 0, size: 1 },
+        { fid: 'f-2', file_name: 'b.md', dir: 0, size: 1 },
+      ] }) };
+    }
+    throw new Error(`unexpected request ${request.url}`);
+  });
+  const provider = new QuarkCloudProvider(http, quarkOptions());
+  assert.deepEqual((await provider.listAll()).map((f) => f.path), ['a.md', 'b.md']);
+  assert.ok(calls >= 2, 'default sync listing should retry transient pagination changes');
+});
+
 test('Baidu lists sibling directories concurrently', async () => {
   let active = 0;
   let maxActive = 0;

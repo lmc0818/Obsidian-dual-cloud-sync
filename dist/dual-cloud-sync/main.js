@@ -1418,7 +1418,7 @@ var QuarkCloudProvider = class {
     const visited = /* @__PURE__ */ new Set();
     const result = [];
     let directories = 0;
-    const tolerant = options.tolerant ?? false;
+    const tolerant = options.tolerant ?? true;
     while (queue.length > 0) {
       const batch = [];
       while (batch.length < LIST_CONCURRENCY2 && queue.length > 0) {
@@ -1765,6 +1765,7 @@ var QuarkCloudProvider = class {
     const seen = /* @__PURE__ */ new Set();
     let expectedTotal;
     let pageSize = PAGE_SIZE;
+    let stalePages = 0;
     for (let page = 1; page <= MAX_PAGES; page += 1) {
       const data = asRecord(await this.api(`${DRIVE_API}/file/sort`, "GET", {
         pdir_fid: parentId,
@@ -1782,20 +1783,31 @@ var QuarkCloudProvider = class {
       if (total === void 0) throw new Error("\u5938\u514B\u672A\u8FD4\u56DE\u6709\u6548\u76EE\u5F55\u603B\u6570");
       if (expectedTotal === void 0) expectedTotal = total;
       else if (expectedTotal !== total) throw new Error("\u5938\u514B\u76EE\u5F55\u5728\u5206\u9875\u671F\u95F4\u53D1\u751F\u53D8\u5316\uFF0C\u5DF2\u6682\u505C\u540C\u6B65");
-      if (list.length > pageSize || entries.length + list.length > total) {
+      if (list.length > pageSize) {
         throw new Error("\u5938\u514B\u5206\u9875\u6570\u636E\u4E0D\u4E00\u81F4\uFF0C\u5DF2\u6682\u505C\u540C\u6B65");
       }
       if (page === 1 && list.length < pageSize && list.length < total) {
         if (list.length === 0) throw new Error("\u5938\u514B\u5206\u9875\u63D0\u524D\u7ED3\u675F\uFF0C\u5DF2\u6682\u505C\u540C\u6B65");
         pageSize = list.length;
       }
+      let duplicates = 0;
       for (const raw of list) {
         const entry = normalizeEntry(raw);
-        if (seen.has(entry.fid)) throw new Error("\u5938\u514B\u5206\u9875\u8FD4\u56DE\u91CD\u590D\u6587\u4EF6\u7F16\u53F7\uFF0C\u5DF2\u6682\u505C\u540C\u6B65");
+        if (seen.has(entry.fid)) {
+          duplicates += 1;
+          continue;
+        }
         seen.add(entry.fid);
         entries.push(entry);
       }
-      if (entries.length === total) return entries;
+      if (entries.length > total) throw new Error("\u5938\u514B\u5206\u9875\u6570\u636E\u4E0D\u4E00\u81F4\uFF0C\u5DF2\u6682\u505C\u540C\u6B65");
+      if (duplicates === list.length) {
+        stalePages += 1;
+        if (stalePages >= 3) throw new Error("\u5938\u514B\u5206\u9875\u8FD4\u56DE\u91CD\u590D\u6587\u4EF6\u7F16\u53F7\uFF0C\u5DF2\u6682\u505C\u540C\u6B65");
+      } else {
+        stalePages = 0;
+      }
+      if (seen.size === total) return entries;
       if (list.length === 0) throw new Error("\u5938\u514B\u5206\u9875\u63D0\u524D\u7ED3\u675F\uFF0C\u5DF2\u6682\u505C\u540C\u6B65");
     }
     throw new Error("\u5938\u514B\u76EE\u5F55\u8D85\u8FC7\u5206\u9875\u5B89\u5168\u4E0A\u9650\uFF0C\u5DF2\u6682\u505C\u540C\u6B65");

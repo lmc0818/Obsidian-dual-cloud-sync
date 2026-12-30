@@ -98,7 +98,7 @@ export interface CloudProvider {
   ensureRoot(): Promise<string>;
   /**
    * Recursively list all files (not directories) under the provider root.
-   * `tolerant` allows retrying transient pagination changes (used by the browse-only listing).
+   * `tolerant` (default true) retries transient pagination changes for both sync and browsing.
    */
   listAll(options?: { tolerant?: boolean }): Promise<CloudObject[]>;
   /** Read a file by its path relative to the provider root. */

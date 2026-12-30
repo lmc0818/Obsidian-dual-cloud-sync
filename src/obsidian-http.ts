@@ -12,20 +12,29 @@ export class ObsidianHttpRequester implements HttpRequester {
       const clean = value.replace(/[\r\n\0]/g, '');
       if (clean) headers[name] = clean;
     }
+    const timeoutMs = request.timeoutMs ?? 30_000;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     let response;
     try {
-      response = await requestUrl({
-        url: request.url,
-        method: request.method,
-        headers,
-        body: request.body instanceof Uint8Array
-          ? request.body.slice().buffer
-          : request.body,
-        throw: request.throw ?? false,
-      });
+      response = await Promise.race([
+        requestUrl({
+          url: request.url,
+          method: request.method,
+          headers,
+          body: request.body instanceof Uint8Array
+            ? request.body.slice().buffer
+            : request.body,
+          throw: request.throw ?? false,
+        }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`请求超时（${Math.round(timeoutMs / 1000)} 秒）`)), timeoutMs);
+        }),
+      ]);
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       throw new Error(`网络请求失败（${request.method} ${describeUrl(request.url)}）：${reason}`);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
     }
     const responseHeaders: Record<string, string> = {};
     for (const [name, value] of Object.entries(response.headers ?? {})) {

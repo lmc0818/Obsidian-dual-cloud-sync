@@ -48,6 +48,8 @@ export interface QuarkClientOptions {
   cookie: string;
   remoteDirName: string;
   onCookieRefreshed?: (cookie: string) => Promise<void>;
+  /** Progress callback during recursive directory listing. */
+  onListProgress?: (files: number, directories: number) => void;
 }
 
 export class QuarkCloudProvider implements CloudProvider {
@@ -55,6 +57,7 @@ export class QuarkCloudProvider implements CloudProvider {
   private cookie: string;
   private readonly dirName: string;
   private readonly onCookieRefreshed?: (cookie: string) => Promise<void>;
+  private readonly onListProgress?: (files: number, directories: number) => void;
   private rootFid: string | undefined;
   private readonly downloadUrlCache = new Map<string, { url: string; expiresAt: number }>();
 
@@ -65,6 +68,7 @@ export class QuarkCloudProvider implements CloudProvider {
     this.cookie = options.cookie;
     this.dirName = options.remoteDirName.trim().replace(/^\/+|\/+$/g, '') || 'Obsidian Dual Sync';
     this.onCookieRefreshed = options.onCookieRefreshed;
+    this.onListProgress = options.onListProgress;
   }
 
   get sessionCookie(): string {
@@ -124,11 +128,13 @@ export class QuarkCloudProvider implements CloudProvider {
     const queue: Array<{ fid: string; prefix: string }> = [{ fid: root, prefix: '' }];
     const visited = new Set<string>();
     const result: CloudObject[] = [];
+    let directories = 0;
     while (queue.length > 0) {
       const { fid, prefix } = queue.shift()!;
       if (visited.has(fid)) continue;
       visited.add(fid);
       const entries = await this.listDirectory(fid);
+      directories += 1;
       for (const entry of entries) {
         const path = prefix ? `${prefix}/${entry.name}` : entry.name;
         if (entry.isDirectory) {
@@ -137,8 +143,9 @@ export class QuarkCloudProvider implements CloudProvider {
           result.push({ path, size: entry.size, updatedAt: entry.updatedAt, hash: entry.hash });
         }
       }
+      this.onListProgress?.(result.length, directories);
     }
-    return result;
+    return result.sort((a, b) => a.path.localeCompare(b.path, 'zh-CN'));
   }
 
   async read(relativePath: string): Promise<Uint8Array> {
@@ -586,6 +593,7 @@ export class QuarkCloudProvider implements CloudProvider {
       ...input,
       headers,
       responseKind: input.responseKind ?? 'text',
+      timeoutMs: input.timeoutMs ?? (input.purpose === 'api' ? 30_000 : 120_000),
     });
   }
 }

@@ -323,7 +323,10 @@ export default class DualCloudSyncPlugin extends Plugin {
     }
   }
 
-  private createProvider(providerId: ProviderId = this.settings.provider): CloudProvider {
+  private createProvider(
+    providerId: ProviderId = this.settings.provider,
+    onListProgress?: (files: number, directories: number) => void,
+  ): CloudProvider {
     if (providerId === 'baidu') {
       const tokens = this.credentials.getBaiduTokens();
       if (!tokens) throw new Error('请先完成百度网盘授权');
@@ -347,6 +350,7 @@ export default class DualCloudSyncPlugin extends Plugin {
       onCookieRefreshed: async (refreshed) => {
         await this.credentials.setQuarkCookie(refreshed);
       },
+      onListProgress,
     });
   }
 
@@ -702,13 +706,20 @@ export default class DualCloudSyncPlugin extends Plugin {
     const providerId = this.settings.provider;
     const state = this.settings.states[providerId];
     const loading = new Notice('正在读取云端文件清单…', 0);
+    const updateLoading = (text: string) => {
+      try { loading.setMessage(text); } catch { /* ignore */ }
+    };
     const dismissLoading = () => {
       try { loading.hide(); } catch { /* ignore */ }
     };
     try {
-      const provider = this.createProvider(providerId);
+      const provider = this.createProvider(providerId, (files, directories) => {
+        updateLoading(`正在读取云端文件清单… 已扫描 ${files} 个文件 / ${directories} 个目录`);
+      });
       await provider.ensureRoot();
+      updateLoading('正在读取云端文件清单… 正在扫描云端目录');
       const remote = await provider.listAll();
+      updateLoading(`正在比对本地文件… 云端 ${remote.length} 个文件`);
       const local = await this.collectLocalFileIndex(remote, state.snapshots, state.lastSyncedAt);
       const entries = buildRemoteList(
         remote, local, state.snapshots, this.app.vault.configDir, this.settings.excludePatterns,

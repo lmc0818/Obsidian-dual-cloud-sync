@@ -1108,18 +1108,27 @@ var ObsidianHttpRequester = class {
       const clean = value.replace(/[\r\n\0]/g, "");
       if (clean) headers[name] = clean;
     }
+    const timeoutMs = request.timeoutMs ?? 3e4;
+    let timer;
     let response;
     try {
-      response = await (0, import_obsidian2.requestUrl)({
-        url: request.url,
-        method: request.method,
-        headers,
-        body: request.body instanceof Uint8Array ? request.body.slice().buffer : request.body,
-        throw: request.throw ?? false
-      });
+      response = await Promise.race([
+        (0, import_obsidian2.requestUrl)({
+          url: request.url,
+          method: request.method,
+          headers,
+          body: request.body instanceof Uint8Array ? request.body.slice().buffer : request.body,
+          throw: request.throw ?? false
+        }),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`\u8BF7\u6C42\u8D85\u65F6\uFF08${Math.round(timeoutMs / 1e3)} \u79D2\uFF09`)), timeoutMs);
+        })
+      ]);
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       throw new Error(`\u7F51\u7EDC\u8BF7\u6C42\u5931\u8D25\uFF08${request.method} ${describeUrl(request.url)}\uFF09\uFF1A${reason}`);
+    } finally {
+      if (timer !== void 0) clearTimeout(timer);
     }
     const responseHeaders = {};
     for (const [name, value] of Object.entries(response.headers ?? {})) {
@@ -1323,6 +1332,7 @@ var QuarkCloudProvider = class {
     this.cookie = options.cookie;
     this.dirName = options.remoteDirName.trim().replace(/^\/+|\/+$/g, "") || "Obsidian Dual Sync";
     this.onCookieRefreshed = options.onCookieRefreshed;
+    this.onListProgress = options.onListProgress;
   }
   get sessionCookie() {
     return this.cookie;
@@ -1382,11 +1392,13 @@ var QuarkCloudProvider = class {
     const queue = [{ fid: root, prefix: "" }];
     const visited = /* @__PURE__ */ new Set();
     const result = [];
+    let directories = 0;
     while (queue.length > 0) {
       const { fid, prefix } = queue.shift();
       if (visited.has(fid)) continue;
       visited.add(fid);
       const entries = await this.listDirectory(fid);
+      directories += 1;
       for (const entry of entries) {
         const path = prefix ? `${prefix}/${entry.name}` : entry.name;
         if (entry.isDirectory) {
@@ -1395,8 +1407,9 @@ var QuarkCloudProvider = class {
           result.push({ path, size: entry.size, updatedAt: entry.updatedAt, hash: entry.hash });
         }
       }
+      this.onListProgress?.(result.length, directories);
     }
-    return result;
+    return result.sort((a, b) => a.path.localeCompare(b.path, "zh-CN"));
   }
   async read(relativePath) {
     const root = await this.ensureRoot();
@@ -1812,7 +1825,8 @@ var QuarkCloudProvider = class {
     return this.http.request({
       ...input,
       headers,
-      responseKind: input.responseKind ?? "text"
+      responseKind: input.responseKind ?? "text",
+      timeoutMs: input.timeoutMs ?? (input.purpose === "api" ? 3e4 : 12e4)
     });
   }
 };
@@ -6007,7 +6021,7 @@ var DualCloudSyncPlugin = class extends import_obsidian6.Plugin {
       }, minutes * 60 * 1e3);
     }
   }
-  createProvider(providerId = this.settings.provider) {
+  createProvider(providerId = this.settings.provider, onListProgress) {
     if (providerId === "baidu") {
       const tokens = this.credentials.getBaiduTokens();
       if (!tokens) throw new Error("\u8BF7\u5148\u5B8C\u6210\u767E\u5EA6\u7F51\u76D8\u6388\u6743");
@@ -6030,7 +6044,8 @@ var DualCloudSyncPlugin = class extends import_obsidian6.Plugin {
       remoteDirName: this.settings.quark.remoteDirName,
       onCookieRefreshed: async (refreshed) => {
         await this.credentials.setQuarkCookie(refreshed);
-      }
+      },
+      onListProgress
     });
   }
   async testConnection() {
@@ -6347,6 +6362,12 @@ var DualCloudSyncPlugin = class extends import_obsidian6.Plugin {
     const providerId = this.settings.provider;
     const state = this.settings.states[providerId];
     const loading = new import_obsidian6.Notice("\u6B63\u5728\u8BFB\u53D6\u4E91\u7AEF\u6587\u4EF6\u6E05\u5355\u2026", 0);
+    const updateLoading = (text) => {
+      try {
+        loading.setMessage(text);
+      } catch {
+      }
+    };
     const dismissLoading = () => {
       try {
         loading.hide();
@@ -6354,9 +6375,13 @@ var DualCloudSyncPlugin = class extends import_obsidian6.Plugin {
       }
     };
     try {
-      const provider = this.createProvider(providerId);
+      const provider = this.createProvider(providerId, (files, directories) => {
+        updateLoading(`\u6B63\u5728\u8BFB\u53D6\u4E91\u7AEF\u6587\u4EF6\u6E05\u5355\u2026 \u5DF2\u626B\u63CF ${files} \u4E2A\u6587\u4EF6 / ${directories} \u4E2A\u76EE\u5F55`);
+      });
       await provider.ensureRoot();
+      updateLoading("\u6B63\u5728\u8BFB\u53D6\u4E91\u7AEF\u6587\u4EF6\u6E05\u5355\u2026 \u6B63\u5728\u626B\u63CF\u4E91\u7AEF\u76EE\u5F55");
       const remote = await provider.listAll();
+      updateLoading(`\u6B63\u5728\u6BD4\u5BF9\u672C\u5730\u6587\u4EF6\u2026 \u4E91\u7AEF ${remote.length} \u4E2A\u6587\u4EF6`);
       const local = await this.collectLocalFileIndex(remote, state.snapshots, state.lastSyncedAt);
       const entries = buildRemoteList(
         remote,

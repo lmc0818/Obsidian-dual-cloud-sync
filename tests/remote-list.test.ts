@@ -51,6 +51,31 @@ test('buildRemoteList classifies cloud files without downloading content', async
   assert.equal(byPath.get('notes/differs.md')?.localHash, await sha256Hex(enc('LOCAL')));
 });
 
+test('buildRemoteList accepts a lightweight path/size index without hashing the whole vault', async () => {
+  const cloud = new MemoryCloud();
+  cloud.files.set('notes/synced.md', enc('SAME'));
+  cloud.files.set('notes/modified.md', enc('REMOTE'));
+  cloud.files.set('notes/cloud-only.md', enc('CLOUD'));
+  const local = new MemoryVault();
+  local.set('notes/synced.md', 'SAME');
+  local.set('notes/modified.md', 'LOCAL');
+  const state = emptyState();
+  state.snapshots['notes/synced.md'] = { hash: await sha256Hex(enc('SAME')), size: 4 };
+
+  const index: RemoteListLocalFile[] = [
+    { path: 'notes/synced.md', size: 4 },
+    { path: 'notes/modified.md', size: 5, hash: await sha256Hex(enc('LOCAL')) },
+  ];
+  const entries = buildRemoteList(await cloud.listAll(), index, state.snapshots, '.obsidian', []);
+  const byPath = new Map(entries.map((entry) => [entry.path, entry]));
+  assert.equal(byPath.size, 3);
+  assert.equal(byPath.get('notes/synced.md')?.status, 'in-sync');
+  assert.equal(byPath.get('notes/synced.md')?.localHash, await sha256Hex(enc('SAME')));
+  assert.equal(byPath.get('notes/modified.md')?.status, 'differs');
+  assert.equal(byPath.get('notes/cloud-only.md')?.status, 'only-cloud');
+  assert.equal(byPath.get('notes/cloud-only.md')?.localHash, undefined);
+});
+
 test('downloadSingleRemoteFile writes a cloud-only file and commits its baseline', async () => {
   const cloud = new MemoryCloud();
   cloud.files.set('notes/picked.md', enc('PICKED'));

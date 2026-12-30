@@ -3607,15 +3607,16 @@ function buildRemoteList(remote, local, baseline, configDir, excludePatterns) {
     if (!localFile) status = "only-cloud";
     else {
       const md5Matches = !!object.hash && !!localFile.md5 && object.hash.toLowerCase() === localFile.md5.toLowerCase();
-      const baselineMatches = !!base && base.hash === localFile.hash && base.size === localFile.size;
-      status = (md5Matches || baselineMatches && base.size === object.size) && localFile.size === object.size ? "in-sync" : "differs";
+      const baselineMatches = !!base && base.size === localFile.size && (!localFile.hash || base.hash === localFile.hash);
+      status = localFile.size === object.size && (md5Matches || baselineMatches) ? "in-sync" : "differs";
     }
+    const localHash = localFile ? localFile.hash ?? base?.hash : void 0;
     entries.push({
       path: object.path,
       size: object.size,
       updatedAt: object.updatedAt,
       status,
-      ...localFile ? { localHash: localFile.hash } : {}
+      ...localHash ? { localHash } : {}
     });
   }
   return entries.sort((a, b) => a.path.localeCompare(b.path, "zh-CN"));
@@ -6306,19 +6307,38 @@ var DualCloudSyncPlugin = class extends import_obsidian6.Plugin {
       }
     }).open();
   }
-  async collectLocalFiles() {
+  /**
+   * Build a lightweight local index for the cloud listing. Only files whose contents
+   * could actually differ from the cloud copy are read and hashed; unchanged baseline
+   * files need only their stat() data, so large vaults open the listing instantly.
+   */
+  async collectLocalFileIndex(remote, baseline, lastSyncedAt) {
     const io = this.createVaultIO();
     const entries = await io.listFiles();
+    const remoteByKey = new Map(remote.map((object) => [pathKey(object.path), object]));
     const result = [];
     for (const file of entries) {
       if (!isSyncablePath(file.path, file.size, io.configDir, this.settings.excludePatterns, this.settings.maxFileBytes)) continue;
-      const bytes = await io.read(file.path);
-      result.push({
-        path: file.path,
-        hash: await sha256Hex(bytes),
-        md5: md5Hex(bytes),
-        size: bytes.byteLength
-      });
+      const key = pathKey(file.path);
+      const object = remoteByKey.get(key);
+      const base = baseline[key];
+      const modifiedSinceSync = lastSyncedAt !== null && file.mtime !== void 0 && file.mtime > lastSyncedAt;
+      const needsHash = !!object && file.size === object.size && (!base || base.size !== file.size || modifiedSinceSync);
+      if (!needsHash) {
+        result.push({ path: file.path, size: file.size });
+        continue;
+      }
+      try {
+        const bytes = await io.read(file.path);
+        result.push({
+          path: file.path,
+          hash: await sha256Hex(bytes),
+          md5: md5Hex(bytes),
+          size: bytes.byteLength
+        });
+      } catch {
+        result.push({ path: file.path, size: file.size });
+      }
     }
     return result;
   }
@@ -6326,10 +6346,18 @@ var DualCloudSyncPlugin = class extends import_obsidian6.Plugin {
   async showRemoteListModal() {
     const providerId = this.settings.provider;
     const state = this.settings.states[providerId];
+    const loading = new import_obsidian6.Notice("\u6B63\u5728\u8BFB\u53D6\u4E91\u7AEF\u6587\u4EF6\u6E05\u5355\u2026", 0);
+    const dismissLoading = () => {
+      try {
+        loading.hide();
+      } catch {
+      }
+    };
     try {
       const provider = this.createProvider(providerId);
       await provider.ensureRoot();
-      const [remote, local] = await Promise.all([provider.listAll(), this.collectLocalFiles()]);
+      const remote = await provider.listAll();
+      const local = await this.collectLocalFileIndex(remote, state.snapshots, state.lastSyncedAt);
       const entries = buildRemoteList(
         remote,
         local,
@@ -6337,20 +6365,28 @@ var DualCloudSyncPlugin = class extends import_obsidian6.Plugin {
         this.app.vault.configDir,
         this.settings.excludePatterns
       );
+      dismissLoading();
       new RemoteListModal({
         app: this.app,
         entries,
-        onDownload: async (path, localHash) => {
+        onDownload: async (path) => {
           this.applyingRemote = true;
           try {
+            const io = this.createVaultIO();
+            let currentHash = null;
+            try {
+              currentHash = await sha256Hex(await io.read(path));
+            } catch {
+              currentHash = null;
+            }
             return await downloadSingleRemoteFile({
               provider,
-              io: this.createVaultIO(),
+              io,
               state,
               path,
               configDir: this.app.vault.configDir,
               excludePatterns: this.settings.excludePatterns,
-              localHash
+              localHash: currentHash
             });
           } finally {
             this.applyingRemote = false;
@@ -6359,11 +6395,26 @@ var DualCloudSyncPlugin = class extends import_obsidian6.Plugin {
         onDownloadBatch: async (items, hooks) => {
           this.applyingRemote = true;
           try {
+            const io = this.createVaultIO();
+            const preciseItems = [];
+            for (const item of items) {
+              if (item.inSync) {
+                preciseItems.push(item);
+                continue;
+              }
+              let currentHash = null;
+              try {
+                currentHash = await sha256Hex(await io.read(item.path));
+              } catch {
+                currentHash = null;
+              }
+              preciseItems.push({ ...item, localHash: currentHash });
+            }
             return await downloadSelectedRemoteFiles({
               provider,
-              io: this.createVaultIO(),
+              io,
               state,
-              items,
+              items: preciseItems,
               configDir: this.app.vault.configDir,
               excludePatterns: this.settings.excludePatterns,
               shouldCancel: hooks.shouldCancel,
@@ -6379,6 +6430,7 @@ var DualCloudSyncPlugin = class extends import_obsidian6.Plugin {
         onBackToAction: () => this.openCloudActionModal()
       }).open();
     } catch (error) {
+      dismissLoading();
       const text = error instanceof Error ? error.message : String(error);
       new import_obsidian6.Notice(`\u8BFB\u53D6\u4E91\u7AEF\u6E05\u5355\u5931\u8D25\uFF1A${text}`);
     }

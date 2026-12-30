@@ -19,6 +19,7 @@ import {
   downloadSelectedRemoteFiles,
   downloadSingleRemoteFile,
   RemoteListModal,
+  type BatchDownloadItem,
   type RemoteListLocalFile,
 } from './remote-list.ts';
 import { openExternalUrl } from './open-external.ts';
@@ -34,6 +35,7 @@ import { createVaultIO as createVaultIOFromAdapter } from './vault-io.ts';
 import { DEFAULT_SYNC_MODE, getSyncModeDefinition, isSyncMode, type SyncMode } from './sync-modes.ts';
 import type {
   AccountInfo,
+  CloudObject,
   CloudProvider,
   DualCloudSettings,
   ProviderId,
@@ -652,19 +654,45 @@ export default class DualCloudSyncPlugin extends Plugin {
     }).open();
   }
 
-  private async collectLocalFiles(): Promise<RemoteListLocalFile[]> {
+  /**
+   * Build a lightweight local index for the cloud listing. Only files whose contents
+   * could actually differ from the cloud copy are read and hashed; unchanged baseline
+   * files need only their stat() data, so large vaults open the listing instantly.
+   */
+  private async collectLocalFileIndex(
+    remote: readonly CloudObject[],
+    baseline: Record<string, ProviderSyncState['snapshots'][string]>,
+    lastSyncedAt: number | null,
+  ): Promise<RemoteListLocalFile[]> {
     const io = this.createVaultIO();
     const entries = await io.listFiles();
+    const remoteByKey = new Map(remote.map((object) => [pathKey(object.path), object]));
     const result: RemoteListLocalFile[] = [];
     for (const file of entries) {
       if (!isSyncablePath(file.path, file.size, io.configDir, this.settings.excludePatterns, this.settings.maxFileBytes)) continue;
-      const bytes = await io.read(file.path);
-      result.push({
-        path: file.path,
-        hash: await sha256Hex(bytes),
-        md5: md5Hex(bytes),
-        size: bytes.byteLength,
-      });
+      const key = pathKey(file.path);
+      const object = remoteByKey.get(key);
+      const base = baseline[key];
+      const modifiedSinceSync = lastSyncedAt !== null
+        && file.mtime !== undefined && file.mtime > lastSyncedAt;
+      const needsHash = !!object
+        && file.size === object.size
+        && (!base || base.size !== file.size || modifiedSinceSync);
+      if (!needsHash) {
+        result.push({ path: file.path, size: file.size });
+        continue;
+      }
+      try {
+        const bytes = await io.read(file.path);
+        result.push({
+          path: file.path,
+          hash: await sha256Hex(bytes),
+          md5: md5Hex(bytes),
+          size: bytes.byteLength,
+        });
+      } catch {
+        result.push({ path: file.path, size: file.size });
+      }
     }
     return result;
   }
@@ -673,27 +701,40 @@ export default class DualCloudSyncPlugin extends Plugin {
   async showRemoteListModal(): Promise<void> {
     const providerId = this.settings.provider;
     const state = this.settings.states[providerId];
+    const loading = new Notice('正在读取云端文件清单…', 0);
+    const dismissLoading = () => {
+      try { loading.hide(); } catch { /* ignore */ }
+    };
     try {
       const provider = this.createProvider(providerId);
       await provider.ensureRoot();
-      const [remote, local] = await Promise.all([provider.listAll(), this.collectLocalFiles()]);
+      const remote = await provider.listAll();
+      const local = await this.collectLocalFileIndex(remote, state.snapshots, state.lastSyncedAt);
       const entries = buildRemoteList(
         remote, local, state.snapshots, this.app.vault.configDir, this.settings.excludePatterns,
       );
+      dismissLoading();
       new RemoteListModal({
         app: this.app,
         entries,
-        onDownload: async (path, localHash) => {
+        onDownload: async (path) => {
           this.applyingRemote = true;
           try {
+            const io = this.createVaultIO();
+            let currentHash: string | null = null;
+            try {
+              currentHash = await sha256Hex(await io.read(path));
+            } catch {
+              currentHash = null;
+            }
             return await downloadSingleRemoteFile({
               provider,
-              io: this.createVaultIO(),
+              io,
               state,
               path,
               configDir: this.app.vault.configDir,
               excludePatterns: this.settings.excludePatterns,
-              localHash,
+              localHash: currentHash,
             });
           } finally {
             this.applyingRemote = false;
@@ -702,11 +743,26 @@ export default class DualCloudSyncPlugin extends Plugin {
         onDownloadBatch: async (items, hooks) => {
           this.applyingRemote = true;
           try {
+            const io = this.createVaultIO();
+            const preciseItems: BatchDownloadItem[] = [];
+            for (const item of items) {
+              if (item.inSync) {
+                preciseItems.push(item);
+                continue;
+              }
+              let currentHash: string | null = null;
+              try {
+                currentHash = await sha256Hex(await io.read(item.path));
+              } catch {
+                currentHash = null;
+              }
+              preciseItems.push({ ...item, localHash: currentHash });
+            }
             return await downloadSelectedRemoteFiles({
               provider,
-              io: this.createVaultIO(),
+              io,
               state,
-              items,
+              items: preciseItems,
               configDir: this.app.vault.configDir,
               excludePatterns: this.settings.excludePatterns,
               shouldCancel: hooks.shouldCancel,
@@ -720,6 +776,7 @@ export default class DualCloudSyncPlugin extends Plugin {
         onBackToAction: () => this.openCloudActionModal(),
       }).open();
     } catch (error) {
+      dismissLoading();
       const text = error instanceof Error ? error.message : String(error);
       new Notice(`读取云端清单失败：${text}`);
     }

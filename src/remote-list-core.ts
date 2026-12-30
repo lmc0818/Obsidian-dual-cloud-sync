@@ -15,7 +15,8 @@ export interface RemoteListEntry {
 
 export interface RemoteListLocalFile {
   path: string;
-  hash: string;
+  /** Optional: listing can use a lightweight path/size index and compute hashes only when needed. */
+  hash?: string;
   md5?: string;
   size: number;
 }
@@ -121,16 +122,19 @@ export function buildRemoteList(
     else {
       const md5Matches = !!object.hash && !!localFile.md5
         && object.hash.toLowerCase() === localFile.md5.toLowerCase();
-      const baselineMatches = !!base && base.hash === localFile.hash && base.size === localFile.size;
-      status = (md5Matches || (baselineMatches && base!.size === object.size)) && localFile.size === object.size
+      // A lightweight index has no hashes: fall back to the baseline size/mtime verdict.
+      const baselineMatches = !!base && base.size === localFile.size
+        && (!localFile.hash || base.hash === localFile.hash);
+      status = localFile.size === object.size && (md5Matches || baselineMatches)
         ? 'in-sync' : 'differs';
     }
+    const localHash = localFile ? (localFile.hash ?? base?.hash) : undefined;
     entries.push({
       path: object.path,
       size: object.size,
       updatedAt: object.updatedAt,
       status,
-      ...(localFile ? { localHash: localFile.hash } : {}),
+      ...(localHash ? { localHash } : {}),
     });
   }
   return entries.sort((a, b) => a.path.localeCompare(b.path, 'zh-CN'));

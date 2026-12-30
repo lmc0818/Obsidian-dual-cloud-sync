@@ -51,6 +51,8 @@ export interface QuarkClientOptions {
   onCookieRefreshed?: (cookie: string) => Promise<void>;
   /** Progress callback during recursive directory listing. */
   onListProgress?: (files: number, directories: number) => void;
+  /** Base delay for transient API retries (milliseconds). */
+  retryDelayMs?: number;
 }
 
 export class QuarkCloudProvider implements CloudProvider {
@@ -59,7 +61,10 @@ export class QuarkCloudProvider implements CloudProvider {
   private readonly dirName: string;
   private readonly onCookieRefreshed?: (cookie: string) => Promise<void>;
   private readonly onListProgress?: (files: number, directories: number) => void;
+  private readonly retryDelayMs: number;
   private rootFid: string | undefined;
+  private listPageSize = PAGE_SIZE;
+  private listConcurrency = LIST_CONCURRENCY;
   private readonly downloadUrlCache = new Map<string, { url: string; expiresAt: number }>();
 
   constructor(
@@ -70,6 +75,7 @@ export class QuarkCloudProvider implements CloudProvider {
     this.dirName = options.remoteDirName.trim().replace(/^\/+|\/+$/g, '') || 'Obsidian Dual Sync';
     this.onCookieRefreshed = options.onCookieRefreshed;
     this.onListProgress = options.onListProgress;
+    this.retryDelayMs = options.retryDelayMs ?? 500;
   }
 
   get sessionCookie(): string {
@@ -133,7 +139,7 @@ export class QuarkCloudProvider implements CloudProvider {
     const tolerant = options.tolerant ?? true;
     while (queue.length > 0) {
       const batch: Array<{ fid: string; prefix: string }> = [];
-      while (batch.length < LIST_CONCURRENCY && queue.length > 0) {
+      while (batch.length < this.listConcurrency && queue.length > 0) {
         const next = queue.shift()!;
         if (visited.has(next.fid)) continue;
         visited.add(next.fid);
@@ -481,6 +487,12 @@ export class QuarkCloudProvider implements CloudProvider {
     return matches[0];
   }
 
+  /** Lower listing pressure after a transient server error. */
+  private throttleListing(): void {
+    this.listConcurrency = Math.max(1, this.listConcurrency - 1);
+    this.listPageSize = Math.max(50, Math.floor(this.listPageSize / 2));
+  }
+
   private async listDirectory(parentId: string, tolerant = false): Promise<QuarkEntry[]> {
     const attempts = tolerant ? 3 : 1;
     let lastError: Error | undefined;
@@ -500,7 +512,7 @@ export class QuarkCloudProvider implements CloudProvider {
     const entries: QuarkEntry[] = [];
     const seen = new Set<string>();
     let expectedTotal: number | undefined;
-    let pageSize = PAGE_SIZE;
+    let pageSize = this.listPageSize;
     let stalePages = 0;
     for (let page = 1; page <= MAX_PAGES; page += 1) {
       const data = asRecord(await this.api(`${DRIVE_API}/file/sort`, 'GET', {
@@ -565,16 +577,38 @@ export class QuarkCloudProvider implements CloudProvider {
       url.searchParams.set('__t', String(Date.now()));
     }
     for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
-    const response = await this.request({
-      url: url.toString(),
-      method,
-      purpose: 'api',
-      body: body ? JSON.stringify(body) : undefined,
-      headers: body ? { 'Content-Type': 'application/json' } : undefined,
-    });
+    const retryable = isRetryableApiRequest(url, method);
+    const maxAttempts = retryable ? 3 : 1;
+    let response: HttpResponse | undefined;
+    let lastError: unknown;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      try {
+        const candidate = await this.request({
+          url: url.toString(),
+          method,
+          purpose: 'api',
+          body: body ? JSON.stringify(body) : undefined,
+          headers: body ? { 'Content-Type': 'application/json' } : undefined,
+        });
+        if (candidate.status === 429 || candidate.status >= 500) {
+          const error = new Error(`夸克请求失败（HTTP ${candidate.status} · ${url.hostname}${url.pathname}）`);
+          if (!retryable || attempt === maxAttempts - 1) throw error;
+          lastError = error;
+        } else {
+          response = candidate;
+          break;
+        }
+      } catch (error) {
+        if (!retryable || !isTransientNetworkError(error) || attempt === maxAttempts - 1) throw error;
+        lastError = error;
+      }
+      if (url.pathname.endsWith('/file/sort')) this.throttleListing();
+      await delay(this.retryDelayMs * (attempt + 1));
+    }
+    if (!response) throw lastError ?? new Error(`夸克请求失败 · ${url.hostname}${url.pathname}`);
     if (response.status === 401 || response.status === 403) throw new QuarkAuthenticationError(response.status);
     if (response.status < 200 || response.status >= 300) {
-      throw new Error(`夸克请求失败（HTTP ${response.status}）`);
+      throw new Error(`夸克请求失败（HTTP ${response.status} · ${url.hostname}${url.pathname}）`);
     }
     let envelope: Record<string, unknown>;
     try {
@@ -743,6 +777,15 @@ function readTotal(data: Record<string, unknown>): number | undefined {
     if (num !== undefined && Number.isSafeInteger(num) && num >= 0) return num;
   }
   return undefined;
+}
+
+function isRetryableApiRequest(url: URL, method: 'GET' | 'POST'): boolean {
+  return method === 'GET' || url.pathname.endsWith('/file/download');
+}
+
+function isTransientNetworkError(error: unknown): boolean {
+  const text = error instanceof Error ? error.message : String(error);
+  return text.includes('请求超时') || text.includes('网络请求失败') || text.includes('ECONNRESET');
 }
 
 function isTransientListingError(error: unknown): boolean {

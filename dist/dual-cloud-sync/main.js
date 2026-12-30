@@ -1363,11 +1363,14 @@ var QuarkCloudProvider = class {
   constructor(http, options) {
     this.http = http;
     this.id = "quark";
+    this.listPageSize = PAGE_SIZE;
+    this.listConcurrency = LIST_CONCURRENCY2;
     this.downloadUrlCache = /* @__PURE__ */ new Map();
     this.cookie = options.cookie;
     this.dirName = options.remoteDirName.trim().replace(/^\/+|\/+$/g, "") || "Obsidian Dual Sync";
     this.onCookieRefreshed = options.onCookieRefreshed;
     this.onListProgress = options.onListProgress;
+    this.retryDelayMs = options.retryDelayMs ?? 500;
   }
   get sessionCookie() {
     return this.cookie;
@@ -1431,7 +1434,7 @@ var QuarkCloudProvider = class {
     const tolerant = options.tolerant ?? true;
     while (queue.length > 0) {
       const batch = [];
-      while (batch.length < LIST_CONCURRENCY2 && queue.length > 0) {
+      while (batch.length < this.listConcurrency && queue.length > 0) {
         const next = queue.shift();
         if (visited.has(next.fid)) continue;
         visited.add(next.fid);
@@ -1756,6 +1759,11 @@ var QuarkCloudProvider = class {
     if (matches.length > 1) throw new Error(`\u5938\u514B\u76EE\u5F55\u4E2D\u5B58\u5728\u591A\u4E2A\u540C\u540D\u9879\u76EE\uFF1A${name}`);
     return matches[0];
   }
+  /** Lower listing pressure after a transient server error. */
+  throttleListing() {
+    this.listConcurrency = Math.max(1, this.listConcurrency - 1);
+    this.listPageSize = Math.max(50, Math.floor(this.listPageSize / 2));
+  }
   async listDirectory(parentId, tolerant = false) {
     const attempts = tolerant ? 3 : 1;
     let lastError;
@@ -1774,7 +1782,7 @@ var QuarkCloudProvider = class {
     const entries = [];
     const seen = /* @__PURE__ */ new Set();
     let expectedTotal;
-    let pageSize = PAGE_SIZE;
+    let pageSize = this.listPageSize;
     let stalePages = 0;
     for (let page = 1; page <= MAX_PAGES; page += 1) {
       const data = asRecord(await this.api(`${DRIVE_API}/file/sort`, "GET", {
@@ -1832,16 +1840,38 @@ var QuarkCloudProvider = class {
       url.searchParams.set("__t", String(Date.now()));
     }
     for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
-    const response = await this.request({
-      url: url.toString(),
-      method,
-      purpose: "api",
-      body: body ? JSON.stringify(body) : void 0,
-      headers: body ? { "Content-Type": "application/json" } : void 0
-    });
+    const retryable = isRetryableApiRequest(url, method);
+    const maxAttempts = retryable ? 3 : 1;
+    let response;
+    let lastError;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      try {
+        const candidate = await this.request({
+          url: url.toString(),
+          method,
+          purpose: "api",
+          body: body ? JSON.stringify(body) : void 0,
+          headers: body ? { "Content-Type": "application/json" } : void 0
+        });
+        if (candidate.status === 429 || candidate.status >= 500) {
+          const error = new Error(`\u5938\u514B\u8BF7\u6C42\u5931\u8D25\uFF08HTTP ${candidate.status} \xB7 ${url.hostname}${url.pathname}\uFF09`);
+          if (!retryable || attempt === maxAttempts - 1) throw error;
+          lastError = error;
+        } else {
+          response = candidate;
+          break;
+        }
+      } catch (error) {
+        if (!retryable || !isTransientNetworkError(error) || attempt === maxAttempts - 1) throw error;
+        lastError = error;
+      }
+      if (url.pathname.endsWith("/file/sort")) this.throttleListing();
+      await delay(this.retryDelayMs * (attempt + 1));
+    }
+    if (!response) throw lastError ?? new Error(`\u5938\u514B\u8BF7\u6C42\u5931\u8D25 \xB7 ${url.hostname}${url.pathname}`);
     if (response.status === 401 || response.status === 403) throw new QuarkAuthenticationError(response.status);
     if (response.status < 200 || response.status >= 300) {
-      throw new Error(`\u5938\u514B\u8BF7\u6C42\u5931\u8D25\uFF08HTTP ${response.status}\uFF09`);
+      throw new Error(`\u5938\u514B\u8BF7\u6C42\u5931\u8D25\uFF08HTTP ${response.status} \xB7 ${url.hostname}${url.pathname}\uFF09`);
     }
     let envelope;
     try {
@@ -1991,6 +2021,13 @@ function readTotal(data) {
     if (num !== void 0 && Number.isSafeInteger(num) && num >= 0) return num;
   }
   return void 0;
+}
+function isRetryableApiRequest(url, method) {
+  return method === "GET" || url.pathname.endsWith("/file/download");
+}
+function isTransientNetworkError(error) {
+  const text = error instanceof Error ? error.message : String(error);
+  return text.includes("\u8BF7\u6C42\u8D85\u65F6") || text.includes("\u7F51\u7EDC\u8BF7\u6C42\u5931\u8D25") || text.includes("ECONNRESET");
 }
 function isTransientListingError(error) {
   const text = error instanceof Error ? error.message : String(error);

@@ -797,6 +797,23 @@
   color: var(--text-normal);
 }
 
+.dcs-action-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.dcs-action-header h3 {
+  margin: 0;
+}
+
+.dcs-action-settings-btn {
+  font-size: var(--font-ui-smaller);
+  padding: 3px 9px;
+  box-shadow: none;
+}
+
 .dcs-action-provider {
   display: flex;
   align-items: center;

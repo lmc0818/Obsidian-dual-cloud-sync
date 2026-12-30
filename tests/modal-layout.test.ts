@@ -165,3 +165,32 @@ test('remote folder list has a .. row and up/root buttons above the folders', ()
   assert.match(preview, /upText\.textContent='\.\.'/);
   assert.match(preview, /back\.onclick=goUp/);
 });
+
+test('encrypted pairing section is shown only for the Baidu backend', () => {
+  const settings = readFileSync(new URL('../src/settings.ts', import.meta.url), 'utf8');
+  assert.match(
+    settings,
+    /if \(this\.plugin\.settings\.provider === 'baidu'\) this\.addPairingSection\(\);/,
+  );
+  const preview = readFileSync(new URL('../preview/settings-ui.html', import.meta.url), 'utf8');
+  assert.match(preview, /id="pairing-card"/);
+  assert.match(preview, /pairing-card'\)\.style\.display=provider==='baidu'\?'':'none'/);
+});
+
+test('cloud action chooser has a settings shortcut right after its title', () => {
+  const chooser = readFileSync(new URL('../src/cloud-action-modal.ts', import.meta.url), 'utf8');
+  const main = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8');
+  const css = readFileSync(new URL('../styles.css', import.meta.url), 'utf8');
+  const preview = readFileSync(new URL('../preview/settings-ui.html', import.meta.url), 'utf8');
+  assert.match(chooser, /onOpenSettings\?: \(\) => void \| Promise<void>/);
+  assert.match(chooser, /dcs-action-header/);
+  assert.match(chooser, /header\.createEl\('h3', \{ text: 'Dual Cloud Sync' \}\)/);
+  assert.match(chooser, /'⚙ 后端配置'/);
+  assert.match(main, /openPluginSettings\(\): void/);
+  assert.match(main, /openTabById\(this\.manifest\.id\)/);
+  assert.match(main, /onOpenSettings: \(\) => this\.openPluginSettings\(\)/);
+  assert.match(css, /\.dcs-action-header\s*\{/);
+  assert.match(css, /\.dcs-action-settings-btn\s*\{/);
+  assert.match(preview, /⚙ 后端配置/);
+  assert.match(preview, /openPluginSettingsPreview\(\)/);
+});

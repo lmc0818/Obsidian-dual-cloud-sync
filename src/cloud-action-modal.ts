@@ -10,6 +10,7 @@ export interface CloudActionModalOptions {
   syncActive: boolean;
   lastSyncedLabel: string;
   onSelectProvider?: (provider: ProviderId) => void | Promise<void>;
+  onOpenSettings?: () => void | Promise<void>;
   onSelect: (action: CloudAction) => void | Promise<void>;
 }
 
@@ -27,7 +28,17 @@ export class CloudActionModal extends Modal {
     const { contentEl } = this;
     contentEl.empty();
     contentEl.addClass('dcs-action-modal');
-    contentEl.createEl('h3', { text: 'Dual Cloud Sync' });
+    const header = contentEl.createDiv('dcs-action-header');
+    header.createEl('h3', { text: 'Dual Cloud Sync' });
+    if (this.options.onOpenSettings) {
+      header.createEl('button', {
+        cls: 'dcs-action-settings-btn',
+        text: '⚙ 后端配置',
+      }).onclick = () => {
+        this.close();
+        void this.options.onOpenSettings?.();
+      };
+    }
     const providerRow = contentEl.createDiv('dcs-action-provider');
     providerRow.createSpan({ text: '同步后端' });
     const selector = providerRow.createEl('select', { cls: 'dcs-action-provider-select' });

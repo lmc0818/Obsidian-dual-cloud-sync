@@ -730,11 +730,25 @@ export default class DualCloudSyncPlugin extends Plugin {
         }
         this.openCloudActionModal();
       },
+      onOpenSettings: () => this.openPluginSettings(),
       onSelect: (action) => {
         if (action === 'sync') void this.syncNow(true);
         else void this.showRemoteListModal();
       },
     }).open();
+  }
+
+  /** Open this plugin's own settings tab directly from the cloud action chooser. */
+  openPluginSettings(): void {
+    const setting = (this.app as unknown as {
+      setting?: { open(): void; openTabById(id: string): void };
+    }).setting;
+    if (!setting) {
+      new Notice('无法直接打开插件设置，请在「设置 → 第三方插件」中手动打开 Dual Cloud Sync');
+      return;
+    }
+    setting.open();
+    setting.openTabById(this.manifest.id);
   }
 
   /** Invalidate the cached browse-only listing when sync or download changes remote/local state. */

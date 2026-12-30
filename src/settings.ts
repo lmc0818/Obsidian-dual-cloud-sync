@@ -26,7 +26,7 @@ export class DualCloudSyncSettingTab extends PluginSettingTab {
     else this.addQuarkSection();
     this.addCommonSection();
     this.addStatusSection();
-    this.addPairingSection();
+    if (this.plugin.settings.provider === 'baidu') this.addPairingSection();
   }
 
   private addProviderSection(): void {

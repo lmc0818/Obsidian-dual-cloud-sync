@@ -801,7 +801,17 @@ var CloudActionModal = class extends import_obsidian.Modal {
     const { contentEl } = this;
     contentEl.empty();
     contentEl.addClass("dcs-action-modal");
-    contentEl.createEl("h3", { text: "Dual Cloud Sync" });
+    const header = contentEl.createDiv("dcs-action-header");
+    header.createEl("h3", { text: "Dual Cloud Sync" });
+    if (this.options.onOpenSettings) {
+      header.createEl("button", {
+        cls: "dcs-action-settings-btn",
+        text: "\u2699 \u540E\u7AEF\u914D\u7F6E"
+      }).onclick = () => {
+        this.close();
+        void this.options.onOpenSettings?.();
+      };
+    }
     const providerRow = contentEl.createDiv("dcs-action-provider");
     providerRow.createSpan({ text: "\u540C\u6B65\u540E\u7AEF" });
     const selector = providerRow.createEl("select", { cls: "dcs-action-provider-select" });
@@ -4648,7 +4658,7 @@ var DualCloudSyncSettingTab = class extends import_obsidian4.PluginSettingTab {
     else this.addQuarkSection();
     this.addCommonSection();
     this.addStatusSection();
-    this.addPairingSection();
+    if (this.plugin.settings.provider === "baidu") this.addPairingSection();
   }
   addProviderSection() {
     new import_obsidian4.Setting(this.containerEl).setName("\u4E91\u76D8\u540E\u7AEF").setDesc("\u540C\u4E00\u77E5\u8BC6\u5E93\u7684\u6240\u6709\u8BBE\u5907\u5FC5\u987B\u9009\u62E9\u76F8\u540C\u540E\u7AEF\u4E0E\u76F8\u540C\u4E91\u7AEF\u76EE\u5F55\u3002").addDropdown((dropdown) => dropdown.addOption("baidu", "\u767E\u5EA6\u7F51\u76D8\uFF08\u5B98\u65B9 OpenAPI\uFF09").addOption("quark", "\u5938\u514B\u7F51\u76D8\uFF08Web API\uFF09").setValue(this.plugin.settings.provider).onChange(async (value) => {
@@ -6634,11 +6644,22 @@ var DualCloudSyncPlugin = class extends import_obsidian6.Plugin {
         }
         this.openCloudActionModal();
       },
+      onOpenSettings: () => this.openPluginSettings(),
       onSelect: (action) => {
         if (action === "sync") void this.syncNow(true);
         else void this.showRemoteListModal();
       }
     }).open();
+  }
+  /** Open this plugin's own settings tab directly from the cloud action chooser. */
+  openPluginSettings() {
+    const setting = this.app.setting;
+    if (!setting) {
+      new import_obsidian6.Notice("\u65E0\u6CD5\u76F4\u63A5\u6253\u5F00\u63D2\u4EF6\u8BBE\u7F6E\uFF0C\u8BF7\u5728\u300C\u8BBE\u7F6E \u2192 \u7B2C\u4E09\u65B9\u63D2\u4EF6\u300D\u4E2D\u624B\u52A8\u6253\u5F00 Dual Cloud Sync");
+      return;
+    }
+    setting.open();
+    setting.openTabById(this.manifest.id);
   }
   /** Invalidate the cached browse-only listing when sync or download changes remote/local state. */
   invalidateRemoteListCache() {

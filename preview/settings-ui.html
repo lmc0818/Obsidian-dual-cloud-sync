@@ -194,7 +194,7 @@ button.cta{background:var(--accent);color:var(--accent-text);border-color:var(--
         </div>
         <div class="row"><div class="row-label">立即同步</div><div class="controls"><button class="cta" onclick="simulateSync()">立即执行同步</button><button onclick="openLogs()">查看日志</button><button onclick="location.href='remote-list.html'">查看云端清单（多选下载）</button></div></div>
       </div>
-      <div class="card">
+      <div class="card" id="pairing-card">
         <h3>多设备配置迁移（加密配对码）</h3>
         <p class="hint">主设备导出加密配对码，副设备粘贴并输入相同保护密码即可复用 AppKey、AppSecret、OAuth Token / Cookie 与目录设置，无需在每台设备重复申请开发者应用或再次授权。配对码经 AES-256-GCM + PBKDF2 加密；本机设备标识与同步基线不会被覆盖。</p>
         <div class="row"><div class="row-label"><div>导出配对码</div><div class="row-desc">设置至少 6 位的保护密码，再通过安全渠道把配对码传给另一台设备。</div></div><div class="controls"><input type="password" id="export-pin" placeholder="配对保护密码（至少 6 位）"><button onclick="exportPairing()">导出</button></div></div>
@@ -208,7 +208,7 @@ button.cta{background:var(--accent);color:var(--accent-text);border-color:var(--
 
 <div class="overlay" id="cloud-action-modal">
   <div class="modal" style="width:min(480px,92vw)">
-    <div class="modal-head"><strong>Dual Cloud Sync</strong><button onclick="closeModal('cloud-action-modal')">关闭</button></div>
+    <div class="modal-head"><span style="display:flex;align-items:center;gap:10px"><strong>Dual Cloud Sync</strong><button style="padding:3px 9px" onclick="openPluginSettingsPreview()">⚙ 后端配置</button></span><button onclick="closeModal('cloud-action-modal')">关闭</button></div>
     <div class="provider-pick"><span>同步后端</span><select id="cloud-action-provider" onchange="setProviderFromAction()"><option value="baidu">百度网盘（官方 OpenAPI）</option><option value="quark">夸克网盘（Web API）</option></select></div>
     <p class="hint" id="cloud-action-status">同步方式：上传真实文件 · 远端仅清单 · 上次同步：尚未同步；两套后端的同步基线彼此隔离。</p>
     <div class="action-card" onclick="closeModal('cloud-action-modal');simulateSync()">
@@ -363,6 +363,7 @@ function switchProvider(){
   provider=document.getElementById('provider').value;
   document.getElementById('baidu-card').style.display=provider==='baidu'?'':'none';
   document.getElementById('quark-card').style.display=provider==='quark'?'':'none';
+  document.getElementById('pairing-card').style.display=provider==='baidu'?'':'none';
   document.getElementById('status-provider').textContent=provider==='baidu'?'百度网盘':'夸克网盘';
   document.getElementById('status-time').textContent='尚未同步';
   document.getElementById('status-files').textContent='0';
@@ -378,6 +379,10 @@ function showProgressToast(pct){
   document.getElementById('status-bar-sync').textContent=`☁ 同步中 ${pct}%`;
 }
 function hideProgressToast(){document.getElementById('status-bar-sync').textContent='☁ 双云同步';}
+function openPluginSettingsPreview(){
+  closeModal('cloud-action-modal');
+  toast('已打开 Dual Cloud Sync 后端配置页');
+}
 function openCloudActionModal(){
   if(syncTimer){document.getElementById('sync-running-modal').classList.add('open');return;}
   document.getElementById('cloud-action-provider').value=provider;

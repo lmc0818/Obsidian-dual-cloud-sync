@@ -1,5 +1,6 @@
 import { sha256Hex } from './hash.ts';
 import { toTaskItem, type MirrorOperation, type MirrorPlan } from './mirror.ts';
+import { isSyncablePath } from './paths.ts';
 import { DEFAULT_SYNC_MODE, type SyncMode } from './sync-modes.ts';
 import type { CheckpointProgress, PreparedSync, StoredSyncOperation } from './sync-engine.ts';
 import type { CloudObject, ProviderId, ProviderSyncState } from './types.ts';
@@ -18,6 +19,8 @@ export interface ResumeCheckpoint {
   fingerprint: string;
   /** Lightweight expectations for paths still referenced by `operations`. */
   pendingPaths: ResumePathExpectation[];
+  /** All syncable local + cloud paths seen when this pass was planned. */
+  knownPaths?: string[];
   /** Operations still pending after the last successful file (no cachedBytes). */
   operations: StoredSyncOperation[];
   completed: number;
@@ -28,6 +31,8 @@ export interface ResumeCheckpoint {
 
 export interface ResumeState {
   checkpoint?: ResumeCheckpoint;
+  /** Latest timestamp at which a per-file checkpoint was verified and persisted. */
+  verifiedAt?: number;
   /** In-flight multipart uploads that can resume from uploaded parts/chunks. */
   uploads: Record<string, UploadSession>;
 }
@@ -96,6 +101,38 @@ function sameLightEntry(
   return true;
 }
 
+/**
+ * Detect additions, deletions or edits outside the pending queue. When any exist,
+ * the interrupted queue must fall back to full reconciliation so a newly created
+ * note is synced in the very next pass instead of waiting for another round.
+ */
+function hasExternalChange(
+  options: ResumePrepareInput,
+  entries: readonly { path: string; size: number; mtime?: number }[],
+  remote: readonly CloudObject[],
+  checkpoint: ResumeCheckpoint,
+): boolean {
+  const localByPath = new Map(entries.map((file) => [file.path, file]));
+  const pending = new Set(checkpoint.pendingPaths.map((entry) => entry.path));
+  const currentPaths = new Set([...localByPath.keys(), ...remote.map((object) => object.path)]);
+
+  if (Array.isArray(checkpoint.knownPaths)) {
+    const known = new Set(checkpoint.knownPaths);
+    if (currentPaths.size !== known.size) return true;
+    for (const path of currentPaths) if (!known.has(path)) return true;
+  }
+
+  const trustedAt = Math.max(options.state.lastSyncedAt ?? 0, options.state.resume?.verifiedAt ?? 0);
+  for (const [key, base] of Object.entries(options.state.snapshots)) {
+    if (pending.has(key)) continue;
+    const local = localByPath.get(key);
+    if (!local) return true;
+    if (local.size !== base.size) return true;
+    if (local.mtime !== undefined && trustedAt > 0 && local.mtime > trustedAt) return true;
+  }
+  return false;
+}
+
 export interface ResumePrepareInput {
   provider: PreparedSync['provider'];
   state: ProviderSyncState;
@@ -147,10 +184,12 @@ export async function prepareResume(options: ResumePrepareInput): Promise<Prepar
 
   const startedAt = Date.now();
   const now = options.now ?? startedAt;
-  const entries = await io.listFiles();
+  const allEntries = await io.listFiles();
+  const entries = allEntries.filter((file) =>
+    isSyncablePath(file.path, file.size, io.configDir, options.excludePatterns, options.maxFileBytes));
   options.onScan?.({
     phase: 'local', path: '正在校验上次中断位置…',
-    completed: entries.length, total: entries.length, discovered: entries.length,
+    completed: allEntries.length, total: allEntries.length, discovered: entries.length,
   });
   const remote = await provider.listAll();
   const localByPath = new Map(entries.map((file) => [file.path, file]));
@@ -159,6 +198,7 @@ export async function prepareResume(options: ResumePrepareInput): Promise<Prepar
     sameLightEntry(localByPath.get(expected.path), expected.local)
     && sameLightEntry(remoteByPath.get(expected.path), expected.remote));
   if (!intact) return discard();
+  if (hasExternalChange(options, entries, remote, checkpoint)) return discard();
 
   const operations: MirrorOperation[] = checkpoint.operations.map((op) => ({ ...op }));
   const tasks = operations.map(toTaskItem);
@@ -184,6 +224,9 @@ export async function prepareResume(options: ResumePrepareInput): Promise<Prepar
     clock: options.now === undefined ? 'wall' : 'injected',
     resumeFingerprint: fingerprint,
     resumeCheckpoint: checkpoint,
+    knownPaths: checkpoint.knownPaths ?? [
+      ...new Set([...entries.map((file) => file.path), ...remote.map((object) => object.path)]),
+    ],
     scanEntries: entries,
     scanRemote: remote,
   };

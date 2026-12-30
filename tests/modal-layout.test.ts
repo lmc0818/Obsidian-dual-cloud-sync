@@ -43,7 +43,7 @@ test('Baidu auth modal always opens a browser and guides users without AppKey', 
   assert.match(settings, /const BAIDU_CONSOLE_URL = 'https:\/\/pan\.baidu\.com\/union'/);
   assert.match(settings, /text: '前往开放平台'/);
   assert.match(settings, /if \(!appKey\) \{[\s\S]*void this\.openConsole\(\);/);
-  assert.match(settings, /const openPromise = openExternalUrl\(url\);/);
+  assert.match(settings, /const openPromise = openExternalUrl\(url, \{ isMobileApp: Platform\.isMobileApp \}\);/);
   assert.match(settings, /new Notice\(method !== 'none'/);
 });
 
@@ -88,6 +88,22 @@ test('ribbon cloud icon opens an action chooser for sync or remote list', () => 
   assert.match(preview, /id="cloud-action-modal"/);
   assert.match(preview, /id="cloud-action-provider"/);
   assert.match(preview, /setProviderFromAction\(\)/);
+});
+
+test('switching backend in the cloud action modal does not destroy the select mid-change', () => {
+  const chooser = readFileSync(new URL('../src/cloud-action-modal.ts', import.meta.url), 'utf8');
+  const main = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8');
+  const onChange = /selector\.onchange = \(\) => \{([\s\S]*?)\n    \};/.exec(chooser)?.[1] ?? '';
+  assert.ok(onChange, 'selector.onchange handler must exist');
+  assert.doesNotMatch(onChange, /this\.close\(\)/, 'do not close the modal inside its own change event');
+  assert.match(onChange, /setTimeout\(/, 'defer re-render until after the change event dispatches');
+  assert.match(chooser, /if \(!this\.opened\) return;/);
+  const callback = /onSelectProvider: async \(provider\) => \{([\s\S]*?)\n      \},/.exec(main)?.[1] ?? '';
+  assert.ok(callback, 'host provider switch callback must exist');
+  const successPath = callback.split('} catch')[0];
+  assert.doesNotMatch(successPath, /openCloudActionModal/, 'success path must keep the modal open');
+  assert.match(successPath, /await this\.saveSettings\(\)/);
+  assert.match(callback, /catch \(error\)/, 'persist failure must be surfaced');
 });
 
 test('remote list uses a folder list with back-to-parent navigation', () => {
@@ -193,4 +209,25 @@ test('cloud action chooser has a settings shortcut right after its title', () =>
   assert.match(css, /\.dcs-action-settings-btn\s*\{/);
   assert.match(preview, /⚙ 后端配置/);
   assert.match(preview, /openPluginSettingsPreview\(\)/);
+});
+
+test('remote folder names stay readable on iPad-width modals', () => {
+  const css = readFileSync(new URL('../styles.css', import.meta.url), 'utf8');
+  const preview = readFileSync(new URL('../preview/remote-list.html', import.meta.url), 'utf8');
+  const previewSettings = readFileSync(new URL('../preview/settings-ui.html', import.meta.url), 'utf8');
+  const tablet = /@media \(max-width: 900px\) \{([\s\S]*?)\n\}/.exec(css)?.[1];
+  assert.ok(tablet, 'tablet-width media query should exist');
+  assert.match(tablet, /\.dcs-remote-folder-row > :first-child\s*\{[\s\S]*?grid-column:\s*1\s*\/\s*-1/);
+  assert.match(tablet, /\.dcs-remote-folder-name\s*\{[\s\S]*?white-space:\s*normal/);
+  assert.match(tablet, /\.dcs-remote-folder-desc\s*\{[\s\S]*?grid-row:\s*2/);
+  assert.match(tablet, /\.dcs-remote-folder-ops\s*\{[\s\S]*?grid-row:\s*2/);
+  const mobile = /@media \(max-width: 640px\) \{([\s\S]*?)\n\}/.exec(css)?.[1];
+  assert.ok(mobile);
+  assert.doesNotMatch(mobile, /\.dcs-remote-folder-desc\s*\{\s*display:\s*none/);
+  assert.match(preview, /@media\(max-width:900px\)\{\.folder-thead\{display:none\}/);
+  assert.match(preview, /\.folder-row>:first-child\{grid-column:1\/-1/);
+  assert.match(preview, /\.folder-name\{white-space:normal/);
+  assert.match(tablet, /\.dual-cloud-sync-setting-card \.setting-item\s*\{[\s\S]*?flex-direction:\s*column/);
+  assert.match(tablet, /\.dual-cloud-sync-setting-card \.setting-item-control input\[type='text'\]\s*\{[\s\S]*?width:\s*100%/);
+  assert.match(previewSettings, /@media\(max-width:900px\)\{\.row\{flex-direction:column/);
 });

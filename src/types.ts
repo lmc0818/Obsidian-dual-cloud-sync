@@ -37,6 +37,8 @@ export interface MirrorSnapshot {
   /** SHA-256 of the last synced plaintext content. */
   hash: string;
   size: number;
+  /** Optional MD5 for providers exposing remote MD5 (e.g. Baidu); absent in older baselines. */
+  md5?: string;
 }
 
 export interface ProviderSyncState {

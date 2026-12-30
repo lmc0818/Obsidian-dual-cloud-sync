@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { prepareResume } from '../src/resume.ts';
-import { executeSync, runSync } from '../src/sync-engine.ts';
+import { computeResumeFingerprint, prepareResume } from '../src/resume.ts';
+import { executeSync, prepareSync, runSync } from '../src/sync-engine.ts';
 import type { CloudProvider } from '../src/types.ts';
 import { emptyState, MemoryCloud, MemoryVault } from './helpers.ts';
 
@@ -96,7 +96,52 @@ test('stale resume checkpoint is discarded when a pending path changed since int
   assert.deepEqual([...cloud.files.keys()].sort(), ['notes/a.md', 'notes/b.md']);
 });
 
-test('unrelated new files do not block resuming the pending queue', async () => {
+test('a new note created after interruption falls back to full reconciliation in the same pass', async () => {
+  const cloud = new MemoryCloud();
+  const vault = new MemoryVault();
+  const state = emptyState();
+  vault.set('notes/a.md', 'AAA', 1000);
+  vault.set('notes/b.md', 'BBB', 1000);
+
+  let writes = 0;
+  const flaky: CloudProvider = {
+    id: cloud.id,
+    checkConnection: () => cloud.checkConnection(),
+    ensureRoot: () => cloud.ensureRoot(),
+    listAll: () => cloud.listAll(),
+    read: (path) => cloud.read(path),
+    delete: (path) => cloud.delete(path),
+    write: async (path, content, options) => {
+      writes += 1;
+      if (writes === 2) throw new Error('上传中断');
+      return cloud.write(path, content, options);
+    },
+  };
+  await assert.rejects(() => runSync({ ...baseOptions(flaky, state, vault, 1000) }), /上传中断/);
+  assert.deepEqual(state.resume?.checkpoint?.knownPaths?.sort(), ['notes/a.md', 'notes/b.md']);
+  assert.equal(state.resume?.verifiedAt, 1000);
+
+  // A new note appears while sync was interrupted; the pending queue must not
+  // defer it to another round.
+  vault.set('notes/new.md', 'NEW', 1500);
+  const stale = await prepareResume({ ...baseOptions(cloud, state, vault, 2000) });
+  assert.equal(stale, null, 'new note invalidates the resume checkpoint');
+  assert.equal(state.resume?.checkpoint, undefined);
+  assert.equal(state.resume?.verifiedAt, 1000, 'verifiedAt stays for hash reuse');
+
+  const vaultReads = vault.readCalls;
+  const prepared = await prepareSync({ ...baseOptions(cloud, state, vault, 2000) });
+  // b.md failed to commit in the interrupted pass and new.md is new; a.md reuses
+  // its checkpoint hash via verifiedAt instead of being re-hashed.
+  assert.equal(vault.readCalls, vaultReads + 2, 'a.md reuses its checkpoint hash');
+  assert.deepEqual(prepared.tasks.map((task) => task.path), ['notes/b.md', 'notes/new.md']);
+  const summary = await executeSync(prepared);
+  assert.equal(summary.uploaded, 2, 'remaining file and new note are synced in a single pass');
+  assert.deepEqual([...cloud.files.keys()].sort(), ['notes/a.md', 'notes/b.md', 'notes/new.md']);
+  assert.equal(state.resume?.verifiedAt, undefined, 'completed pass clears verifiedAt');
+});
+
+test('editing an already completed file after interruption also triggers full reconciliation', async () => {
   const cloud = new MemoryCloud();
   const vault = new MemoryVault();
   const state = emptyState();
@@ -119,18 +164,48 @@ test('unrelated new files do not block resuming the pending queue', async () => 
   };
   await assert.rejects(() => runSync({ ...baseOptions(flaky, state, vault, 1000) }), /上传中断/);
 
-  // A new unrelated local file appears while the pending path (b.md) is untouched.
-  vault.set('notes/new.md', 'NEW', 1500);
+  // Same size, different content and newer mtime than the verified checkpoint.
+  vault.set('notes/a.md', 'AAB', 1500);
+  const stale = await prepareResume({ ...baseOptions(cloud, state, vault, 2000) });
+  assert.equal(stale, null, 'same-size edits after interruption must not be missed');
+
+  const vaultReads = vault.readCalls;
+  const prepared = await prepareSync({ ...baseOptions(cloud, state, vault, 2000) });
+  // Only the edited a.md and the never-committed b.md are hashed.
+  assert.equal(vault.readCalls, vaultReads + 2, 'completed baseline files are not re-hashed');
+  assert.deepEqual(prepared.tasks.map((task) => task.path).sort(), ['notes/a.md', 'notes/b.md']);
+  const fresh = await executeSync(prepared);
+  assert.equal(fresh.uploaded, 2);
+  assert.equal(new TextDecoder().decode(await cloud.read('notes/a.md')), 'AAB');
+});
+
+test('legacy checkpoint without knownPaths or verifiedAt still resumes safely', async () => {
+  const cloud = new MemoryCloud();
+  const vault = new MemoryVault();
+  const state = emptyState();
+  vault.set('notes/b.md', 'BBB', 1000);
+  const fingerprint = await computeResumeFingerprint({
+    provider: cloud.id, mode: 'bidirectional', deviceId: 'device-a',
+    configDir: '.obsidian', excludePatterns: [], maxFileBytes: 1024 * 1024,
+  });
+  state.resume = {
+    uploads: {},
+    checkpoint: {
+      fingerprint,
+      pendingPaths: [{ path: 'notes/b.md', local: { size: 3, mtime: 1000 }, remote: null }],
+      operations: [{
+        kind: 'upload', path: 'notes/b.md', payload: 'local',
+        expectedLocalHash: null, action: '上传', message: '上传 notes/b.md',
+      }],
+      completed: 0, total: 1, startedAt: 1000, updatedAt: 1000,
+    },
+  };
   const prepared = await prepareResume({ ...baseOptions(cloud, state, vault, 2000) });
-  assert.ok(prepared, 'unrelated additions must not invalidate the pending queue');
-  assert.deepEqual(prepared.tasks.map((task) => task.path), ['notes/b.md']);
+  assert.ok(prepared, 'legacy checkpoint without knownPaths remains resumable');
+  assert.equal(prepared.tasks.length, 1);
   const summary = await executeSync(prepared);
   assert.equal(summary.uploaded, 1);
-
-  // The next full pass discovers the newly added file.
-  const next = await runSync({ ...baseOptions(cloud, state, vault, 3000) });
-  assert.equal(next.uploaded, 1);
-  assert.deepEqual([...cloud.files.keys()].sort(), ['notes/a.md', 'notes/b.md', 'notes/new.md']);
+  assert.equal(new TextDecoder().decode(await cloud.read('notes/b.md')), 'BBB');
 });
 
 test('empty checkpoint is discarded instead of producing an empty resume pass', async () => {

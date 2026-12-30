@@ -279,11 +279,18 @@ export class QuarkCloudProvider implements CloudProvider {
 
   private async deleteByFid(fid: string): Promise<void> {
     this.downloadUrlCache.delete(fid);
-    await this.api(`${DRIVE_API}/file/delete`, 'POST', {}, {
-      action_type: 2,
-      filelist: [fid],
-      exclude_fids: [],
-    });
+    try {
+      await this.api(`${DRIVE_API}/file/delete`, 'POST', {}, {
+        action_type: 2,
+        filelist: [fid],
+        exclude_fids: [],
+      });
+    } catch (error) {
+      // A 5xx may be returned after the server already applied the delete;
+      // treat "already gone" responses as success so retrying is idempotent.
+      if (isMissingFileResponse(error)) return;
+      throw error;
+    }
   }
 
   private async uploadNewFile(parentId: string, relativePath: string, name: string, content: Uint8Array): Promise<void> {
@@ -565,41 +572,136 @@ export class QuarkCloudProvider implements CloudProvider {
       } catch (error) {
         if (!tolerant || !isTransientListingError(error)) throw error;
         lastError = error instanceof Error ? error : new Error(String(error));
-        await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+        // Unstable pagination often means the server is throttling or ignoring a large _size.
+        this.throttleListing();
+        await new Promise((resolve) => setTimeout(resolve, 350 * (attempt + 1)));
       }
     }
     throw lastError ?? new Error('夸克目录读取失败');
   }
 
   private async listDirectoryOnce(parentId: string): Promise<QuarkEntry[]> {
+    return this.listDirectoryWithPageSize(parentId, this.listPageSize, true);
+  }
+
+  private async requestSortPage(
+    parentId: string,
+    page: number,
+    pageSize: number,
+    sort = 'file_name:asc',
+  ): Promise<Record<string, unknown>> {
+    return asRecord(await this.api(`${DRIVE_API}/file/sort`, 'GET', {
+      pdir_fid: parentId,
+      _page: String(page),
+      _size: String(pageSize),
+      _sort: sort,
+      _fetch_total: '1',
+      _fetch_sub_dirs: '0',
+      fetch_all_file: '1',
+      fetch_risk_file_name: '1',
+    }));
+  }
+
+  /** Cross-check with a different sort order to rule out a skipped page. */
+  private async crossCheckByReverseSort(
+    parentId: string,
+    seen: Set<string>,
+    total: number,
+  ): Promise<QuarkEntry[]> {
+    const found: QuarkEntry[] = [];
+    const pageSize = 50;
+    for (let page = 1; page <= MAX_PAGES; page += 1) {
+      const data = await this.requestSortPage(parentId, page, pageSize, 'file_name:desc');
+      const list = data.list;
+      if (!Array.isArray(list) || list.length === 0) break;
+      for (const raw of list) {
+        const entry = normalizeEntry(raw);
+        if (!seen.has(entry.fid)) {
+          seen.add(entry.fid);
+          found.push(entry);
+        }
+      }
+      if (seen.size >= total) break;
+    }
+    return found;
+  }
+
+  private async resolveShortPagination(
+    parentId: string,
+    seen: Set<string>,
+    entries: QuarkEntry[],
+    total: number,
+    pageSize: number,
+    allowDowngrade: boolean,
+    page: number,
+  ): Promise<QuarkEntry[]> {
+    if (allowDowngrade && pageSize > 50) {
+      // Retry from page 1 with a smaller page size to avoid offset drift or server-side caps.
+      this.throttleListing();
+      return this.listDirectoryWithPageSize(parentId, 50, false);
+    }
+    // Quark occasionally reports a total inflated by 1 (stale count / unlistable item).
+    // Accept that only after a reverse-sort rescan finds no additional entry; otherwise abort
+    // so an incomplete directory listing can never cause local files to be deleted.
+    if (total - seen.size <= 1) {
+      entries.push(...await this.crossCheckByReverseSort(parentId, seen, total));
+      if (total - seen.size <= 1) return entries;
+    }
+    throw new Error(`夸克分页提前结束，已暂停同步（目录 ${parentId} · 第 ${page} 页 · 页大小 ${pageSize} · 已读 ${seen.size} · 总数 ${total}）`);
+  }
+
+  private async listDirectoryWithPageSize(
+    parentId: string,
+    initialPageSize: number,
+    allowDowngrade: boolean,
+  ): Promise<QuarkEntry[]> {
     const entries: QuarkEntry[] = [];
     const seen = new Set<string>();
     let expectedTotal: number | undefined;
-    let pageSize = this.listPageSize;
+    let expectedTotalKey: string | undefined;
+    let pageSize = initialPageSize;
     let stalePages = 0;
     for (let page = 1; page <= MAX_PAGES; page += 1) {
-      const data = asRecord(await this.api(`${DRIVE_API}/file/sort`, 'GET', {
-        pdir_fid: parentId,
-        _page: String(page),
-        _size: String(pageSize),
-        _sort: 'file_name:asc',
-        _fetch_total: '1',
-        _fetch_sub_dirs: '0',
-        fetch_all_file: '1',
-        fetch_risk_file_name: '1',
-      }));
-      const list = data.list;
+      let data = await this.requestSortPage(parentId, page, pageSize);
+      let list = data.list;
       if (!Array.isArray(list)) throw new Error('夸克目录响应不完整');
-      const total = readTotal(data);
-      if (total === undefined) throw new Error('夸克未返回有效目录总数');
-      if (expectedTotal === undefined) expectedTotal = total;
-      else if (expectedTotal !== total) throw new Error('夸克目录在分页期间发生变化，已暂停同步');
+      const primaryTotal = totalCandidates(data)[0];
+      if (!primaryTotal) throw new Error('夸克未返回有效目录总数');
+      if (expectedTotal === undefined) {
+        expectedTotal = primaryTotal.total;
+        expectedTotalKey = primaryTotal.key;
+      } else {
+        // Prefer the same field as page 1: Quark occasionally switches which
+        // metadata field carries the total between pages.
+        const observed = (expectedTotalKey ? readTotalByKey(data, expectedTotalKey) : undefined)
+          ?? primaryTotal.total;
+        if (observed !== expectedTotal) {
+          if (allowDowngrade) {
+            // A real change (often an async delete task completing) invalidates the
+            // current offset; back off and rescan the directory from page 1.
+            this.throttleListing();
+            await delay(300);
+            return this.listDirectoryWithPageSize(parentId, Math.min(50, pageSize), false);
+          }
+          throw new Error(`夸克目录在分页期间发生变化，已暂停同步（目录 ${parentId} · 第 ${page} 页 · 原总数 ${expectedTotal} · 当前 ${observed}）`);
+        }
+      }
+      const total = expectedTotal;
       if (list.length > pageSize) {
         throw new Error('夸克分页数据不一致，已暂停同步');
       }
+      if (list.length === 0 && seen.size !== total) {
+        // A single empty page may be a transient server hiccup; confirm the exact page once.
+        await delay(150);
+        data = await this.requestSortPage(parentId, page, pageSize);
+        list = data.list;
+        if (!Array.isArray(list)) throw new Error('夸克目录响应不完整');
+      }
       // Some Quark endpoints cap _size below the requested value; adopt the effective page size.
       if (page === 1 && list.length < pageSize && list.length < total) {
-        if (list.length === 0) throw new Error('夸克分页提前结束，已暂停同步');
+        if (list.length === 0) {
+          return this.resolveShortPagination(parentId, seen, entries, total, pageSize, allowDowngrade, page);
+        }
         pageSize = list.length;
       }
       let duplicates = 0;
@@ -620,7 +722,9 @@ export class QuarkCloudProvider implements CloudProvider {
         stalePages = 0;
       }
       if (seen.size === total) return entries;
-      if (list.length === 0) throw new Error('夸克分页提前结束，已暂停同步');
+      if (list.length === 0) {
+        return this.resolveShortPagination(parentId, seen, entries, total, pageSize, allowDowngrade, page);
+      }
     }
     throw new Error('夸克目录超过分页安全上限，已暂停同步');
   }
@@ -819,31 +923,44 @@ function recordHasNoId(record: Record<string, unknown>): boolean {
 }
 
 /** Quark returns the directory total in different places depending on API version. */
-function readTotal(data: Record<string, unknown>): number | undefined {
+function totalCandidates(data: Record<string, unknown>): Array<{ key: string; total: number }> {
   const metadata = asRecord(data.metadata);
   const envelopeMetadata = asRecord(data.__envelope_metadata);
   const pageInfo = asRecord(data.page_info);
-  const candidates = [
-    data.total,
-    data._total,
-    data.total_count,
-    data.count,
-    data.file_count,
-    metadata._total,
-    metadata.total,
-    envelopeMetadata._total,
-    envelopeMetadata.total,
-    pageInfo.total,
+  const candidates: Array<[string, unknown]> = [
+    ['data.total', data.total],
+    ['data._total', data._total],
+    ['data.total_count', data.total_count],
+    ['metadata._total', metadata._total],
+    ['metadata.total', metadata.total],
+    ['envelopeMetadata._total', envelopeMetadata._total],
+    ['envelopeMetadata.total', envelopeMetadata.total],
+    ['pageInfo.total', pageInfo.total],
+    // count/file_count can describe the current page rather than the directory.
+    ['data.count', data.count],
+    ['data.file_count', data.file_count],
   ];
-  for (const candidate of candidates) {
+  const found: Array<{ key: string; total: number }> = [];
+  for (const [key, candidate] of candidates) {
     const num = finiteNumber(candidate);
-    if (num !== undefined && Number.isSafeInteger(num) && num >= 0) return num;
+    if (num !== undefined && Number.isSafeInteger(num) && num >= 0) found.push({ key, total: num });
   }
-  return undefined;
+  return found;
+}
+
+function readTotalByKey(data: Record<string, unknown>, key: string): number | undefined {
+  return totalCandidates(data).find((entry) => entry.key === key)?.total;
 }
 
 function isRetryableApiRequest(url: URL, method: 'GET' | 'POST'): boolean {
-  return method === 'GET' || url.pathname.endsWith('/file/download');
+  return method === 'GET'
+    || url.pathname.endsWith('/file/download')
+    || url.pathname.endsWith('/file/delete');
+}
+
+function isMissingFileResponse(error: unknown): boolean {
+  const text = error instanceof Error ? error.message : String(error);
+  return /FILE_NOT_EXIST|FILE_NOT_FOUND|NOT_FOUND|不存在|已删除/i.test(text);
 }
 
 function isTransientNetworkError(error: unknown): boolean {

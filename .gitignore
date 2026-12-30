@@ -11,6 +11,9 @@ data.json
 # The release bundle under dist/dual-cloud-sync/ is committed instead.
 /main.js
 
+# Local iPad installation archive (generated on demand)
+/dual-cloud-sync-ipad.zip
+
 # OS and editor artifacts
 .DS_Store
 Thumbs.db

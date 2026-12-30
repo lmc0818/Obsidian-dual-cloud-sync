@@ -866,3 +866,234 @@
 .status-bar-item.dcs-status-sync:hover {
   color: var(--interactive-accent);
 }
+
+/* ── Tablet / narrow-modal folder list (iPad portrait, split view, phones) ── */
+@media (max-width: 900px) {
+  .dcs-remote-folder-thead {
+    display: none;
+  }
+
+  .dcs-remote-folder-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 4px 8px;
+    padding: 8px 10px;
+  }
+
+  .dcs-remote-folder-row > :first-child {
+    grid-column: 1 / -1;
+    min-width: 0;
+  }
+
+  .dcs-remote-folder-name {
+    white-space: normal;
+    overflow: visible;
+    overflow-wrap: anywhere;
+  }
+
+  .dcs-remote-folder-desc {
+    grid-column: 1;
+    grid-row: 2;
+    text-align: left;
+  }
+
+  .dcs-remote-folder-ops {
+    grid-column: 2;
+    grid-row: 2;
+  }
+
+  .dual-cloud-sync-setting-card .setting-item {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .dual-cloud-sync-setting-card .setting-item-info,
+  .dual-cloud-sync-setting-card .setting-item-control {
+    width: 100%;
+    flex: 0 0 auto;
+  }
+
+  .dual-cloud-sync-setting-card .setting-item-control {
+    justify-content: flex-start;
+  }
+
+  .dual-cloud-sync-setting-card .setting-item-control input[type='text'] {
+    width: 100%;
+    max-width: none;
+  }
+}
+
+/* ── Mobile / narrow-screen layout (Android, iOS, compact windows) ────── */
+@media (max-width: 640px) {
+  .modal.dcs-sync-modal-shell {
+    width: 100vw;
+    max-width: 100vw;
+    height: 100dvh;
+    max-height: 100dvh;
+    border-radius: 0;
+  }
+
+  .dcs-sync-head {
+    padding: 10px 12px 6px;
+  }
+
+  .dcs-sync-head strong {
+    font-size: 16px;
+  }
+
+  .dcs-sync-body {
+    padding: 4px 12px 12px;
+  }
+
+  .dcs-sync-foot {
+    padding: 8px 12px max(8px, env(safe-area-inset-bottom));
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .dcs-sync-actions {
+    flex-wrap: wrap;
+    width: 100%;
+  }
+
+  .dcs-sync-actions button,
+  .dcs-sync-checkbox {
+    min-height: 36px;
+  }
+
+  .dcs-sync-actions button {
+    flex: 1 1 auto;
+  }
+
+  .dcs-sync-checkbox {
+    flex: 1 1 auto;
+  }
+
+  .dcs-sync-confirm-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+    min-height: 0;
+  }
+
+  .dcs-sync-rules {
+    border-left: none;
+    border-top: 1px solid var(--background-modifier-border);
+    padding-left: 0;
+    padding-top: 10px;
+  }
+
+  .dcs-sync-option {
+    padding: 10px;
+  }
+
+  .dcs-sync-stats {
+    gap: 6px;
+  }
+
+  .dcs-sync-stat {
+    padding: 8px 6px;
+  }
+
+  .dcs-sync-stat-num {
+    font-size: 19px;
+  }
+
+  .dcs-sync-stat-label {
+    font-size: 11px;
+  }
+
+  .dcs-sync-thead {
+    display: none;
+  }
+
+  .dcs-sync-thead,
+  .dcs-sync-task-row {
+    grid-template-columns: 22px 66px minmax(0, 1fr) minmax(0, 1fr);
+    gap: 5px;
+    padding: 7px 8px;
+    font-size: 11px;
+  }
+
+  .dcs-sync-task-list,
+  .dcs-sync-stream {
+    max-height: none;
+  }
+
+  .dcs-sync-task-tools {
+    flex-wrap: wrap;
+  }
+
+  .dcs-sync-task-tools input {
+    flex: 1 1 120px;
+  }
+
+  .dcs-sync-task-row.dcs-remote-row {
+    grid-template-columns: 20px minmax(0, 1fr) auto;
+    gap: 4px 6px;
+    padding: 8px;
+  }
+
+  .dcs-sync-task-row.dcs-remote-row > :nth-child(3),
+  .dcs-sync-task-row.dcs-remote-row > :nth-child(4) {
+    grid-column: 2;
+    text-align: left;
+  }
+
+  .dcs-sync-task-row.dcs-remote-row > :nth-child(5) {
+    grid-column: 3;
+    grid-row: 1 / span 3;
+    align-self: center;
+  }
+
+  .dcs-remote-nav {
+    gap: 6px;
+  }
+
+  .dcs-remote-back-action {
+    margin-left: 0;
+  }
+
+  .dcs-remote-folders {
+    max-height: 200px;
+  }
+
+  .dcs-qr-image {
+    width: min(200px, 60vw);
+    height: min(200px, 60vw);
+  }
+
+  .dcs-qr-actions,
+  .dcs-modal-row {
+    flex-wrap: wrap;
+  }
+
+  .dcs-modal-row > button {
+    min-height: 36px;
+  }
+
+  .dcs-action-provider select {
+    max-width: 100%;
+  }
+
+  .dual-cloud-sync-setting-card {
+    padding: 10px;
+  }
+}
+
+@media (max-height: 560px) {
+  .modal.dcs-sync-modal-shell {
+    height: 96vh;
+    max-height: 96vh;
+  }
+
+  .dcs-sync-confirm-grid {
+    min-height: 0;
+  }
+
+  .dcs-sync-task-list,
+  .dcs-sync-stream,
+  .dcs-sync-log,
+  .dcs-remote-folders {
+    max-height: 180px;
+  }
+}

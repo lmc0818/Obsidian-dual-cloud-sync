@@ -1,7 +1,7 @@
 {
   "name": "dual-cloud-sync",
-  "version": "0.4.21",
-  "author": "AILMT",
+  "version": "0.4.22",
+  "author": "lmc0818",
   "private": true,
   "description": "Obsidian 双云同步插件：可选百度网盘或夸克网盘，云端保持真实目录与文件，支持双向镜像与云端清单按需下载",
   "repository": {

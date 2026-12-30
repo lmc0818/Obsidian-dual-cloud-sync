@@ -69,6 +69,7 @@ input[type="text"]:focus{border-color:var(--accent)}
 .folder-desc{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-size:11px}
 .folder-ops{display:flex;align-items:center;justify-content:flex-end;gap:6px}
 .folder-row button{padding:2px 8px;font-size:11px}
+@media(max-width:900px){.folder-thead{display:none}.folder-row{grid-template-columns:minmax(0,1fr) auto;gap:4px 8px;padding:8px 10px}.folder-row>:first-child{grid-column:1/-1;min-width:0}.folder-name{white-space:normal;overflow:visible;overflow-wrap:anywhere}.folder-desc{grid-column:1;grid-row:2;text-align:left}.folder-ops{grid-column:2;grid-row:2}}
 .table{border:1px solid var(--border);border-radius:6px;overflow:hidden}
 .thead,.row{display:grid;grid-template-columns:22px minmax(0,1fr) 70px 96px auto;gap:8px;align-items:center;padding:7px 11px;font-size:12px}
 .thead{background:var(--surface);color:var(--muted);border-bottom:1px solid var(--border)}
@@ -397,7 +398,7 @@ function renderProgress(body, folderCount, fileCount, downloadable){
   hint.textContent=`云端共 ${folderCount} 个文件夹、${fileCount} 个文件，其中 ${downloadable} 个可下载。正在批量下载所选文件；已下载的文件会立即更新同步基线，可随时停止，剩余文件不会被删除。`;
   body.appendChild(hint);
   const p=batch;
-  const percent=p.total?Math.round(p.completed/p.total*100):0;
+  const percent=p.total?(p.completed/p.total*100).toFixed(2):'0.00';
   const head=document.createElement('div'); head.className='progress-head';
   head.innerHTML='<span>正在同步文件</span><span>'+percent+'%</span>'; body.appendChild(head);
   const track=document.createElement('div'); track.className='track';

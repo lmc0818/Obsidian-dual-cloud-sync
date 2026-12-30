@@ -1,4 +1,5 @@
 import { Modal, type App } from 'obsidian';
+import { formatPercent, percentOf } from './progress-notice-core.ts';
 import {
   DEFAULT_SYNC_MODE,
   SYNC_MODES,
@@ -43,14 +44,14 @@ abstract class DcsModal extends Modal {
   }
 }
 
-function head(parent: HTMLElement, title: string, backLabel?: string, onBack?: () => void): void {
+function head(parent: HTMLElement, title: string, backLabel?: string, onBack?: () => void): HTMLElement {
   const row = div(parent, 'dcs-sync-head');
   const left = div(row, 'dcs-sync-head-left');
   if (backLabel && onBack) {
     const back = left.createEl('button', { cls: 'dcs-sync-back', text: backLabel });
     back.onclick = onBack;
   }
-  left.createEl('strong', { text: title });
+  return left.createEl('strong', { text: title });
 }
 
 function foot(parent: HTMLElement): HTMLDivElement {
@@ -151,6 +152,7 @@ class SyncConfirmModal extends DcsModal {
 }
 
 class SyncScanModal extends DcsModal {
+  private scanTitleEl!: HTMLElement;
   private pathEl!: HTMLDivElement;
   private countEl!: HTMLElement;
   private fillEl!: HTMLDivElement;
@@ -171,7 +173,7 @@ class SyncScanModal extends DcsModal {
   onOpen(): void {
     super.onOpen();
     const { contentEl } = this;
-    head(contentEl, '正在扫描远端目录…',
+    this.scanTitleEl = head(contentEl, '正在扫描本地文件…',
       this.onBack ? '← 返回入口' : undefined, this.onBack ? () => this.goBack() : undefined);
 
     const body = div(contentEl, 'dcs-sync-body');
@@ -205,11 +207,13 @@ class SyncScanModal extends DcsModal {
 
   update(progress: ScanProgress): void {
     this.lastProgress = progress;
-    const phaseText = progress.phase === 'local' ? '本地' : progress.phase === 'remote' ? '远端' : '事件';
-    const pct = progress.total > 0 ? Math.round((progress.completed / progress.total) * 100) : 0;
+    this.scanTitleEl.setText(progress.phase === 'local' ? '正在扫描本地文件…'
+      : progress.phase === 'remote' ? '正在扫描远端目录…' : '正在比对文件…');
+    const phaseText = progress.phase === 'local' ? '本地' : progress.phase === 'remote' ? '远端' : '比对';
+    const pct = percentOf(progress.completed, progress.total);
     this.pathEl.setText(`[${phaseText}] ${progress.path}`);
     this.countEl.setText(`${progress.completed} / ${progress.total}`);
-    this.fillEl.setCssStyles({ width: `${pct}%` });
+    this.fillEl.setCssStyles({ width: `${formatPercent(pct)}%` });
     this.doneEl.setText(String(progress.completed));
     this.leftEl.setText(String(Math.max(0, progress.total - progress.completed)));
     this.itemsEl.setText(String(progress.discovered));
@@ -338,7 +342,7 @@ class SyncRunningModal extends DcsModal {
     this.pathEl = div(body, 'dcs-sync-path', '准备同步…');
     const progressHead = div(body, 'dcs-sync-progress-head');
     progressHead.createSpan({ text: '同步进度' });
-    this.pctEl = progressHead.createEl('b', { text: '0%' });
+    this.pctEl = progressHead.createEl('b', { text: '0.00%' });
     const track = div(body, 'dcs-sync-track');
     this.fillEl = div(track, 'dcs-sync-fill');
     this.fillEl.setCssStyles({ width: '0%' });
@@ -366,10 +370,10 @@ class SyncRunningModal extends DcsModal {
   }
 
   private renderProgress(progress: ApplyProgress): void {
-    const pct = Math.round((progress.completed / Math.max(1, progress.total)) * 100);
+    const pct = percentOf(progress.completed, progress.total);
     this.pathEl.setText(progress.path);
-    this.pctEl.setText(`${pct}%`);
-    this.fillEl.setCssStyles({ width: `${pct}%` });
+    this.pctEl.setText(`${formatPercent(pct)}%`);
+    this.fillEl.setCssStyles({ width: `${formatPercent(pct)}%` });
     this.countEl.setText(`${progress.completed} / ${progress.total} 项`);
     this.actionEl.setText(progress.completed > 0 ? progress.action : '准备同步…');
   }

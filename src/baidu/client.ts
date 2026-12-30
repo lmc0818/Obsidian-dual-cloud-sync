@@ -21,6 +21,8 @@ const MAX_ATTEMPTS = 3;
 const REFRESH_MARGIN_MS = 5 * 60 * 1000;
 const DOWNLOAD_USER_AGENT = 'pan.baidu.com';
 const LIST_CONCURRENCY = 4;
+const DIR_LIST_CACHE_TTL_MS = 30_000;
+const DIR_LIST_CACHE_MAX = 256;
 
 interface BaiduFileItem {
   fs_id: number;
@@ -56,6 +58,7 @@ export class BaiduCloudProvider implements CloudProvider {
   private tokenExpiresAt: number;
   private readonly root: string;
   private readonly retryDelayMs: number;
+  private readonly dirListCache = new Map<string, { expiresAt: number; items: BaiduFileItem[] }>();
   private refreshChain: Promise<string> = Promise.resolve('');
 
   constructor(
@@ -193,17 +196,39 @@ export class BaiduCloudProvider implements CloudProvider {
     return { objects, subdirs };
   }
 
-  async read(relativePath: string): Promise<Uint8Array> {
-    const token = await this.ensureFreshToken();
-    const remotePath = this.toRemotePath(relativePath);
+  private invalidateDirList(remotePath: string): void {
+    const parent = parentOf(remotePath);
+    for (const key of this.dirListCache.keys()) {
+      if (key === remotePath || key === parent || key.startsWith(`${remotePath}/`)) {
+        this.dirListCache.delete(key);
+      }
+    }
+  }
+
+  private async listParentItems(dirPath: string, token: string): Promise<BaiduFileItem[]> {
+    const cached = this.dirListCache.get(dirPath);
+    if (cached && cached.expiresAt > Date.now()) return cached.items;
     const listed = this.readJson(await this.get(
-      `${PAN_API}/file?method=list&dir=${encodeURIComponent(parentOf(remotePath))}`
+      `${PAN_API}/file?method=list&dir=${encodeURIComponent(dirPath)}`
       + `&start=0&limit=1000&web=1&access_token=${encodeURIComponent(token)}`,
     ));
     if (listed.errno !== 0 || !Array.isArray(listed.list)) {
-      throw this.authOrError(listed.errno, `百度读取文件信息失败：${relativePath}`);
+      throw this.authOrError(listed.errno, `百度读取文件信息失败：${dirPath}`);
     }
-    const match = (listed.list as BaiduFileItem[]).find((item) => item.path === remotePath);
+    const items = listed.list as BaiduFileItem[];
+    if (this.dirListCache.size >= DIR_LIST_CACHE_MAX) {
+      const oldest = this.dirListCache.keys().next().value;
+      if (oldest !== undefined) this.dirListCache.delete(oldest);
+    }
+    this.dirListCache.set(dirPath, { expiresAt: Date.now() + DIR_LIST_CACHE_TTL_MS, items });
+    return items;
+  }
+
+  async read(relativePath: string): Promise<Uint8Array> {
+    const token = await this.ensureFreshToken();
+    const remotePath = this.toRemotePath(relativePath);
+    const items = await this.listParentItems(parentOf(remotePath), token);
+    const match = items.find((item) => item.path === remotePath);
     if (!match || Number(match.isdir) !== 0) throw new Error(`百度中未找到文件：${relativePath}`);
 
     const metas = this.readJson(await this.get(
@@ -294,7 +319,10 @@ export class BaiduCloudProvider implements CloudProvider {
         if (precreate.errno === -8) return; // object already present
         throw this.authOrError(precreate.errno, `百度预创建失败：${relativePath}`);
       }
-      if (precreate.return_type === 2) return; // rapid upload: content already on Baidu
+      if (precreate.return_type === 2) {
+        this.invalidateDirList(remotePath);
+        return; // rapid upload: content already on Baidu
+      }
       if (precreate.return_type !== 1 || typeof precreate.uploadid !== 'string') {
         throw new Error(`百度预创建返回异常：${relativePath}`);
       }
@@ -333,6 +361,7 @@ export class BaiduCloudProvider implements CloudProvider {
     }
     if (!committed.fs_id) throw new Error(`百度提交响应缺少文件标识：${relativePath}`);
     await this.options.onUploadSessionChange?.(relativePath, null);
+    this.invalidateDirList(remotePath);
   }
 
   async delete(relativePath: string): Promise<void> {
@@ -356,6 +385,7 @@ export class BaiduCloudProvider implements CloudProvider {
         throw this.authOrError(item.errno, `百度删除失败：${relativePath}`, response);
       }
     }
+    this.invalidateDirList(remotePath);
   }
 
   private async uploadChunk(remotePath: string, uploadId: string, partseq: number, chunk: Uint8Array): Promise<void> {

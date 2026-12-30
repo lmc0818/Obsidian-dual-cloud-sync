@@ -1,4 +1,5 @@
 import { Modal, Notice, type App } from 'obsidian';
+import { formatPercent, percentOf } from './progress-notice-core.ts';
 import {
   buildRemoteList,
   downloadSelectedRemoteFiles,
@@ -497,8 +498,7 @@ export class RemoteListModal extends Modal {
   }
 
   private renderProgress(parent: HTMLElement, progress: BatchDownloadProgress): void {
-    const percent = progress.total > 0
-      ? Math.round((progress.completed / progress.total) * 100) : 0;
+    const percent = formatPercent(percentOf(progress.completed, progress.total));
     parent.createDiv('dual-cloud-sync-hint').setText(
       '正在批量下载所选文件；已下载的文件会立即更新同步基线，可随时停止，剩余文件不会被删除。',
     );

@@ -39,6 +39,7 @@ h3{font-size:15px;font-weight:600;margin:0 0 8px}
 .row-label{flex:0 0 240px}
 .row-desc{color:var(--muted);font-size:12px;margin-top:2px}
 .controls{display:flex;align-items:center;gap:6px;flex:1;max-width:380px}
+@media(max-width:900px){.row{flex-direction:column;align-items:stretch;gap:8px}.row-label,.controls{flex:1 1 auto;width:100%;max-width:none}}
 input,select,textarea{background:var(--input);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:5px 8px;font:inherit;font-size:12px;outline:none}
 input:focus,select:focus,textarea:focus{border-color:var(--accent)}
 input[type="text"],input[type="password"],select,textarea{flex:1;min-width:0}
@@ -339,7 +340,7 @@ button.cta{background:var(--accent);color:var(--accent-text);border-color:var(--
     </div>
     <div class="sync-body">
       <div class="scan-path" id="running-path">嵌入式学习/C语言/week 5/day3/练习题/老师作业/AI作答</div>
-      <div class="progress-head"><span style="font-weight:600">同步进度</span><b id="running-pct">0%</b></div>
+      <div class="progress-head"><span style="font-weight:600">同步进度</span><b id="running-pct">0.00%</b></div>
       <div class="progress-track"><div class="progress-fill" id="running-fill" style="width:0%"></div></div>
       <div class="sync-stream" id="running-stream"></div>
     </div>
@@ -376,7 +377,7 @@ function openRunningFromToast(){
   if(syncTimer) document.getElementById('sync-running-modal').classList.add('open');
 }
 function showProgressToast(pct){
-  document.getElementById('status-bar-sync').textContent=`☁ 同步中 ${pct}%`;
+  document.getElementById('status-bar-sync').textContent=`☁ 同步中 ${pct.toFixed(2)}%`;
 }
 function hideProgressToast(){document.getElementById('status-bar-sync').textContent='☁ 双云同步';}
 function openPluginSettingsPreview(){
@@ -433,7 +434,7 @@ function startSyncScan(){
     const left=Math.max(0,total-done);
     document.getElementById('scan-path').textContent=SCAN_PATHS[Math.floor(done/60)%SCAN_PATHS.length];
     document.getElementById('scan-count').textContent=`${done} / ${total}`;
-    document.getElementById('scan-fill').style.width=Math.round(done/total*100)+'%';
+    document.getElementById('scan-fill').style.width=(done/total*100).toFixed(2)+'%';
     document.getElementById('stat-done').textContent=String(done);
     document.getElementById('stat-left').textContent=String(left);
     document.getElementById('stat-items').textContent=String(items);
@@ -461,8 +462,8 @@ function startSyncRunning(){
   let pct=0,index=0;
   const paint=()=>{
     const path=TASK_PATHS[index%TASK_PATHS.length];
-    document.getElementById('running-pct').textContent=pct+'%';
-    document.getElementById('running-fill').style.width=pct+'%';
+    document.getElementById('running-pct').textContent=pct.toFixed(2)+'%';
+    document.getElementById('running-fill').style.width=pct.toFixed(2)+'%';
     document.getElementById('running-path').textContent=path;
     showProgressToast(pct);
   };

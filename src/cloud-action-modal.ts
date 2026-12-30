@@ -8,7 +8,7 @@ export interface CloudActionModalOptions {
   provider: ProviderId;
   modeLabel: string;
   syncActive: boolean;
-  lastSyncedLabel: string;
+  lastSyncedLabel: string | (() => string);
   onSelectProvider?: (provider: ProviderId) => void | Promise<void>;
   onOpenSettings?: () => void | Promise<void>;
   onSelect: (action: CloudAction) => void | Promise<void>;
@@ -16,7 +16,9 @@ export interface CloudActionModalOptions {
 
 /** Ribbon entry point: choose between running sync and browsing the cloud file list. */
 export class CloudActionModal extends Modal {
-  private readonly options: CloudActionModalOptions;
+  private options: CloudActionModalOptions;
+  private switching = false;
+  private opened = false;
 
   constructor(options: CloudActionModalOptions) {
     super(options.app);
@@ -25,6 +27,11 @@ export class CloudActionModal extends Modal {
 
   onOpen(): void {
     super.onOpen();
+    this.opened = true;
+    this.render();
+  }
+
+  private render(): void {
     const { contentEl } = this;
     contentEl.empty();
     contentEl.addClass('dcs-action-modal');
@@ -53,11 +60,24 @@ export class CloudActionModal extends Modal {
     selector.value = this.options.provider;
     selector.onchange = () => {
       const next = selector.value as ProviderId;
-      this.close();
-      void this.options.onSelectProvider?.(next);
+      if (this.switching || next === this.options.provider) return;
+      this.switching = true;
+      this.options.provider = next;
+      // Never destroy the <select> inside its own change event: some Electron/WebView
+      // builds crash when the popup element is detached mid-event. Defer both the
+      // re-render and the host callback until after the event finishes dispatching.
+      setTimeout(() => {
+        this.switching = false;
+        if (!this.opened) return;
+        this.render();
+        void this.options.onSelectProvider?.(next);
+      }, 0);
     };
+    const lastSyncedLabel = typeof this.options.lastSyncedLabel === 'function'
+      ? this.options.lastSyncedLabel()
+      : this.options.lastSyncedLabel;
     contentEl.createDiv('dual-cloud-sync-hint').setText(
-      `同步方式：${this.options.modeLabel} · 上次同步：${this.options.lastSyncedLabel}；两套后端的同步基线彼此隔离。`,
+      `同步方式：${this.options.modeLabel} · 上次同步：${lastSyncedLabel}；两套后端的同步基线彼此隔离。`,
     );
 
     const syncBtn = contentEl.createDiv('dcs-action-card');
@@ -82,6 +102,7 @@ export class CloudActionModal extends Modal {
   }
 
   onClose(): void {
+    this.opened = false;
     this.contentEl.empty();
     super.onClose();
   }

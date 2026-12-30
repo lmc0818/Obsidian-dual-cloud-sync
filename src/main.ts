@@ -1,6 +1,7 @@
 import {
   Modal,
   Notice,
+  Platform,
   Plugin,
   type App,
 } from 'obsidian';
@@ -32,6 +33,7 @@ import {
   type RemoteListCache,
 } from './remote-list-cache.ts';
 import { openExternalUrl } from './open-external.ts';
+import { copyText } from './platform.ts';
 import { SyncProgressNotice } from './progress-notice.ts';
 import { resolveRibbonAction } from './progress-notice-core.ts';
 import { prepareResume, type ResumeState } from './resume.ts';
@@ -86,11 +88,15 @@ function normalizeResumeState(saved: unknown): ResumeState | undefined {
       && typeof (op as StoredSyncOperation).path === 'string'
       && typeof (op as StoredSyncOperation).action === 'string')
     : [];
+  const knownPaths = cp && typeof cp === 'object' && Array.isArray(cp.knownPaths)
+    ? cp.knownPaths.filter((path): path is string => typeof path === 'string')
+    : undefined;
   const checkpoint = cp && typeof cp === 'object' && typeof cp.fingerprint === 'string'
     && Array.isArray(cp.pendingPaths) && operations.length > 0
     ? {
       fingerprint: cp.fingerprint,
       pendingPaths: cp.pendingPaths,
+      ...(knownPaths ? { knownPaths } : {}),
       operations,
       completed: Number(cp.completed) || 0,
       total: Number(cp.total) || operations.length,
@@ -98,7 +104,11 @@ function normalizeResumeState(saved: unknown): ResumeState | undefined {
       updatedAt: Number(cp.updatedAt) || Date.now(),
     }
     : undefined;
-  return checkpoint || Object.keys(uploads).length > 0 ? { uploads, checkpoint } : undefined;
+  const verifiedAt = typeof raw.verifiedAt === 'number' && Number.isFinite(raw.verifiedAt)
+    ? raw.verifiedAt : undefined;
+  return checkpoint || verifiedAt !== undefined || Object.keys(uploads).length > 0
+    ? { uploads, ...(verifiedAt !== undefined ? { verifiedAt } : {}), checkpoint }
+    : undefined;
 }
 
 function normalizeProviderState(saved: unknown): ProviderSyncState {
@@ -830,22 +840,29 @@ export default class DualCloudSyncPlugin extends Plugin {
 
   /** Ribbon click entry: pick sync or remote file list instead of starting sync directly. */
   openCloudActionModal(): void {
-    const providerId = this.settings.provider;
-    const state = this.settings.states[providerId];
     new CloudActionModal({
       app: this.app,
-      provider: providerId,
+      provider: this.settings.provider,
       modeLabel: getSyncModeDefinition(this.settings.syncMode).label,
       syncActive: this.activeSyncSession?.isActive() ?? false,
-      lastSyncedLabel: state.lastSyncedAt
-        ? new Date(state.lastSyncedAt).toLocaleString() : '尚未同步',
+      lastSyncedLabel: () => {
+        const state = this.settings.states[this.settings.provider];
+        return state.lastSyncedAt
+          ? new Date(state.lastSyncedAt).toLocaleString() : '尚未同步';
+      },
       onSelectProvider: async (provider) => {
-        if (provider !== this.settings.provider) {
-          this.settings.provider = provider;
+        if (provider === this.settings.provider) return;
+        const previous = this.settings.provider;
+        this.settings.provider = provider;
+        try {
           await this.saveSettings();
           new Notice(`已切换同步后端：${provider === 'baidu' ? '百度网盘' : '夸克网盘'}；两套云端状态与同步基线彼此隔离`);
+        } catch (error) {
+          this.settings.provider = previous;
+          const text = error instanceof Error ? error.message : String(error);
+          new Notice(`切换同步后端失败：${text}`);
+          this.openCloudActionModal();
         }
-        this.openCloudActionModal();
       },
       onOpenSettings: () => this.openPluginSettings(),
       onSelect: (action) => {
@@ -1059,7 +1076,7 @@ class QuarkQrLoginModal extends Modal {
     contentEl.createEl('h3', { text: '夸克网盘扫码登录' });
     contentEl.createEl('p', {
       cls: 'dual-cloud-sync-hint',
-      text: '请用夸克 App 扫描下方二维码并在手机端确认；确认后会自动完成登录，无需回到设置页。',
+      text: '请用夸克 App 扫描下方二维码并在手机端确认；确认后会自动完成登录，无需回到设置页。手机端可长按二维码保存后用夸克 App 从相册识别，或点「在浏览器打开」登录。',
     });
 
     const wrap = contentEl.createDiv('dcs-qr-wrap');
@@ -1071,13 +1088,22 @@ class QuarkQrLoginModal extends Modal {
       this.imageEl.detach();
     }
     this.statusEl = wrap.createDiv({ cls: 'dcs-qr-status', text: '等待夸克 App 扫码确认…' });
+    const urlBox = contentEl.createEl('textarea', { cls: 'dcs-qr-url' });
+    urlBox.value = this.session.qrUrl;
+    urlBox.readOnly = true;
+    urlBox.rows = 2;
+
     const actions = wrap.createDiv('dcs-qr-actions');
     actions.createEl('button', { text: '复制链接' }).onclick = async () => {
-      await navigator.clipboard.writeText(this.session.qrUrl);
-      new Notice('夸克登录链接已复制');
+      const copied = await copyText(this.session.qrUrl, urlBox);
+      if (copied) new Notice('夸克登录链接已复制');
+      else {
+        urlBox.select();
+        new Notice('无法访问剪贴板，请手动全选下方链接复制');
+      }
     };
     actions.createEl('button', { text: '在浏览器打开' }).onclick = async () => {
-      const method = await openExternalUrl(this.session.qrUrl);
+      const method = await openExternalUrl(this.session.qrUrl, { isMobileApp: Platform.isMobileApp });
       if (method === 'none') new Notice('无法自动打开浏览器，请复制链接手动打开');
     };
     actions.createEl('button', { text: '刷新二维码' }).onclick = () => {
@@ -1087,11 +1113,6 @@ class QuarkQrLoginModal extends Modal {
       void this.plugin.startQuarkQrLogin(this.onSuccess);
     };
     actions.createEl('button', { text: '取消并返回设置' }).onclick = () => this.close();
-
-    const urlBox = contentEl.createEl('textarea', { cls: 'dcs-qr-url' });
-    urlBox.value = this.session.qrUrl;
-    urlBox.readOnly = true;
-    urlBox.rows = 2;
 
     void this.pollOnce();
     this.timer = window.setInterval(() => { void this.pollOnce(); }, 2000);

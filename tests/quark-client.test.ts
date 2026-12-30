@@ -289,3 +289,154 @@ test('reads directory total from envelope metadata and page_info', async () => {
   const provider = new QuarkCloudProvider(http, clientOptions());
   assert.deepEqual((await provider.listAll()).map((f) => f.path), ['note.md']);
 });
+
+test('Quark confirms an empty page once before treating it as premature pagination end', async () => {
+  let rootCalls = 0;
+  const http = new MockHttp((request) => {
+    const url = new URL(request.url);
+    if (url.pathname.endsWith('/file') && request.method === 'POST') return { body: ok({ fid: 'root-fid' }) };
+    const pdir = url.searchParams.get('pdir_fid');
+    if (pdir === '0') return { body: ok({ total: 0, list: [] }) };
+    if (pdir === 'root-fid') {
+      rootCalls += 1;
+      if (rootCalls === 1) return { body: ok({ total: 1, list: [] }) };
+      return { body: ok({ total: 1, list: [{ fid: 'f-1', file_name: 'note.md', dir: 0, size: 3 }] }) };
+    }
+    throw new Error(`unexpected pdir: ${pdir}`);
+  });
+  const provider = new QuarkCloudProvider(http, clientOptions());
+  assert.deepEqual((await provider.listAll()).map((f) => f.path), ['note.md']);
+  assert.ok(rootCalls >= 2, 'empty page should be confirmed before aborting');
+});
+
+test('Quark downgrades page size and rescans when large pages hit offset drift', async () => {
+  const http = new MockHttp((request) => {
+    const url = new URL(request.url);
+    if (url.pathname.endsWith('/file') && request.method === 'POST') return { body: ok({ fid: 'root-fid' }) };
+    if (url.pathname.endsWith('/file/sort')) {
+      const pdir = url.searchParams.get('pdir_fid');
+      if (pdir === '0') return { body: ok({ total: 0, list: [] }) };
+      const size = Number(url.searchParams.get('_size'));
+      const page = Number(url.searchParams.get('_page'));
+      if (size > 50) {
+        // Server caps large pages to 100 but computes the next offset from the requested size.
+        const list = page === 1
+          ? Array.from({ length: 100 }, (_, i) => ({ fid: `f-${i}`, file_name: `note-${i}.md`, dir: 0, size: 1 }))
+          : [];
+        return { body: ok({ total: 150, list }) };
+      }
+      const start = (page - 1) * size;
+      const list = Array.from({ length: Math.max(0, Math.min(size, 150 - start)) }, (_, i) => ({
+        fid: `f-${start + i}`, file_name: `note-${start + i}.md`, dir: 0, size: 1,
+      }));
+      return { body: ok({ total: 150, list }) };
+    }
+    throw new Error(`unexpected request: ${request.url}`);
+  });
+  const provider = new QuarkCloudProvider(http, clientOptions());
+  const files = await provider.listAll();
+  assert.equal(files.length, 150, 'downgraded rescan must recover every file');
+  assert.ok(http.requests.some((r) => new URL(r.url).searchParams.get('_size') === '50'));
+});
+
+test('Quark pagination failure includes diagnostic details for troubleshooting', async () => {
+  const http = new MockHttp((request) => {
+    const url = new URL(request.url);
+    if (url.pathname.endsWith('/file') && request.method === 'POST') return { body: ok({ fid: 'root-fid' }) };
+    if (url.pathname.endsWith('/file/sort')) {
+      const pdir = url.searchParams.get('pdir_fid');
+      if (pdir === '0') return { body: ok({ total: 0, list: [] }) };
+      return { body: ok({ total: 5, list: [] }) };
+    }
+    throw new Error(`unexpected request: ${request.url}`);
+  });
+  const provider = new QuarkCloudProvider(http, clientOptions());
+  await assert.rejects(
+    () => provider.listAll(),
+    /夸克分页提前结束，已暂停同步（目录 root-fid · 第 1 页 · 页大小 \d+ · 已读 0 · 总数 5）/,
+  );
+});
+
+test('Quark tolerates a total inflated by one after reverse-sort verification', async () => {
+  const all = Array.from({ length: 9 }, (_, i) => ({ fid: `f-${i}`, file_name: `note-${i}.md`, dir: 0, size: 1 }));
+  const http = new MockHttp((request) => {
+    const url = new URL(request.url);
+    if (url.pathname.endsWith('/file') && request.method === 'POST') return { body: ok({ fid: 'root-fid' }) };
+    if (url.pathname.endsWith('/file/sort')) {
+      const pdir = url.searchParams.get('pdir_fid');
+      if (pdir === '0') return { body: ok({ total: 0, list: [] }) };
+      const sort = url.searchParams.get('_sort');
+      const page = Number(url.searchParams.get('_page'));
+      const size = Number(url.searchParams.get('_size'));
+      if (sort === 'file_name:desc' && page === 1 && size === 50) {
+        return { body: ok({ total: 10, list: [...all].reverse() }) };
+      }
+      if (page === 1) return { body: ok({ total: 10, list: all }) };
+      return { body: ok({ total: 10, list: [] }) };
+    }
+    throw new Error(`unexpected request: ${request.url}`);
+  });
+  const provider = new QuarkCloudProvider(http, clientOptions());
+  assert.deepEqual((await provider.listAll()).map((f) => f.path), all.map((_, i) => `note-${i}.md`));
+});
+
+test('Quark reverse-sort verification recovers an entry missed by forward pagination', async () => {
+  const forward = Array.from({ length: 9 }, (_, i) => ({ fid: `f-${i}`, file_name: `note-${i}.md`, dir: 0, size: 1 }));
+  const reverse = [{ fid: 'f-9', file_name: 'note-9.md', dir: 0, size: 1 }, ...forward.slice().reverse()];
+  const http = new MockHttp((request) => {
+    const url = new URL(request.url);
+    if (url.pathname.endsWith('/file') && request.method === 'POST') return { body: ok({ fid: 'root-fid' }) };
+    if (url.pathname.endsWith('/file/sort')) {
+      const pdir = url.searchParams.get('pdir_fid');
+      if (pdir === '0') return { body: ok({ total: 0, list: [] }) };
+      const sort = url.searchParams.get('_sort');
+      const page = Number(url.searchParams.get('_page'));
+      if (sort === 'file_name:desc') return { body: ok({ total: 10, list: page === 1 ? reverse : [] }) };
+      return { body: ok({ total: 10, list: page === 1 ? forward : [] }) };
+    }
+    throw new Error(`unexpected request: ${request.url}`);
+  });
+  const provider = new QuarkCloudProvider(http, clientOptions());
+  const paths = (await provider.listAll()).map((f) => f.path);
+  assert.equal(paths.length, 10);
+  assert.ok(paths.includes('note-9.md'), 'reverse-sort must recover the missing entry');
+});
+
+test('Quark ignores metadata field drift between pages of the same directory', async () => {
+  const http = new MockHttp((request) => {
+    const url = new URL(request.url);
+    if (url.pathname.endsWith('/file') && request.method === 'POST') return { body: ok({ fid: 'root-fid' }) };
+    if (url.pathname.endsWith('/file/sort')) {
+      if (url.searchParams.get('pdir_fid') === '0') return { body: ok({ total: 0, list: [] }) };
+      const page = Number(url.searchParams.get('_page'));
+      if (page === 1) {
+        return { body: ok({ total: 2, list: [{ fid: 'f-1', file_name: 'a.md', dir: 0, size: 1 }] }) };
+      }
+      // Page 2 drops data.total and exposes a page-sized count instead.
+      return { body: ok({ count: 1, metadata: { _total: 2 }, list: [{ fid: 'f-2', file_name: 'b.md', dir: 0, size: 1 }] }) };
+    }
+    throw new Error(`unexpected request: ${request.url}`);
+  });
+  const provider = new QuarkCloudProvider(http, clientOptions());
+  assert.deepEqual((await provider.listAll()).map((f) => f.path), ['a.md', 'b.md']);
+});
+
+test('Quark directory change error carries diagnostic details after repeated rescans', async () => {
+  let calls = 0;
+  const http = new MockHttp((request) => {
+    const url = new URL(request.url);
+    if (url.pathname.endsWith('/file') && request.method === 'POST') return { body: ok({ fid: 'root-fid' }) };
+    if (url.pathname.endsWith('/file/sort')) {
+      if (url.searchParams.get('pdir_fid') === '0') return { body: ok({ total: 0, list: [] }) };
+      calls += 1;
+      const total = calls % 2 === 1 ? 3 : 2;
+      return { body: ok({ total, list: [{ fid: 'f-1', file_name: 'a.md', dir: 0, size: 1 }] }) };
+    }
+    throw new Error(`unexpected request: ${request.url}`);
+  });
+  const provider = new QuarkCloudProvider(http, clientOptions());
+  await assert.rejects(
+    () => provider.listAll(),
+    /夸克目录在分页期间发生变化，已暂停同步（目录 root-fid · 第 \d+ 页 · 原总数 \d+ · 当前 \d+）/,
+  );
+});

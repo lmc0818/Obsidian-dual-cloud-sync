@@ -1,6 +1,7 @@
-import { Modal, Notice, PluginSettingTab, Setting, type App } from 'obsidian';
+import { Modal, Notice, Platform, PluginSettingTab, Setting, type App } from 'obsidian';
 import { getBaiduAuthorizationUrl } from './baidu/auth.ts';
 import { openExternalUrl } from './open-external.ts';
+import { confirmAction, copyText } from './platform.ts';
 import type DualCloudSyncPlugin from './main.ts';
 import { SYNC_MODES, isSyncMode } from './sync-modes.ts';
 import type { ProviderId } from './types.ts';
@@ -40,7 +41,9 @@ export class DualCloudSyncSettingTab extends PluginSettingTab {
         .onChange(async (value) => {
           this.plugin.settings.provider = value as ProviderId;
           await this.plugin.saveSettings();
-          this.display();
+          // Rebuild the settings pane after the dropdown's change event finishes;
+          // detaching the select mid-event can crash some mobile/Electron WebViews.
+          setTimeout(() => this.display(), 0);
         }));
   }
 
@@ -355,7 +358,11 @@ export class DualCloudSyncSettingTab extends PluginSettingTab {
       .addButton((button) => button
         .setButtonText('清理旧版目录')
         .onClick(async () => {
-          if (!window.confirm('确定删除当前云盘同步根目录下旧版的 objects/ 与 events/ 文件夹？真实笔记文件不受影响。')) return;
+          if (!(await confirmAction(
+            this.app,
+            '确定删除当前云盘同步根目录下旧版的 objects/ 与 events/ 文件夹？真实笔记文件不受影响。',
+            '确认清理',
+          ))) return;
           try {
             await this.plugin.cleanupLegacyCloudLayout();
             new Notice('已清理旧版 objects/ 与 events/ 目录');
@@ -444,10 +451,10 @@ class PairingCodeModal extends Modal {
     box.rows = 6;
     const row = contentEl.createDiv('dcs-modal-row');
     row.createEl('button', { text: '复制配对码' }).onclick = async () => {
-      try {
-        await navigator.clipboard.writeText(this.code);
+      const copied = await copyText(this.code, box);
+      if (copied) {
         new Notice('配对码已复制到剪贴板');
-      } catch {
+      } else {
         box.select();
         new Notice('无法访问剪贴板，请手动全选复制');
       }
@@ -525,15 +532,20 @@ class BaiduAuthModal extends Modal {
         this.showError('请先填写百度开放平台的 AppKey');
         return;
       }
-      await navigator.clipboard.writeText(url);
-      new Notice('百度授权链接已复制，请粘贴到浏览器打开');
+      const copied = await copyText(url, this.urlBox);
+      if (copied) {
+        new Notice('百度授权链接已复制，请粘贴到浏览器打开');
+      } else {
+        this.urlBox?.select();
+        new Notice('无法访问剪贴板，请手动全选上方链接复制');
+      }
     };
 
     this.statusEl = contentEl.createDiv('dual-cloud-sync-hint');
     this.urlBox = contentEl.createEl('textarea', { cls: 'dual-cloud-sync-pairing-code' });
     this.urlBox.readOnly = true;
     this.urlBox.rows = 2;
-    this.urlBox.placeholder = '授权网页地址将显示在这里；若浏览器未自动弹出，请复制链接手动打开';
+    this.urlBox.placeholder = '授权网页地址将显示在这里；若浏览器未自动弹出，请复制链接手动打开。手机端授权完成后请复制授权码，切回 Obsidian 粘贴。';
 
     const inputRow = contentEl.createDiv('dcs-modal-row');
     this.codeInput = inputRow.createEl('textarea');
@@ -571,7 +583,7 @@ class BaiduAuthModal extends Modal {
   }
 
   private async openConsole(): Promise<void> {
-    const method = await openExternalUrl(BAIDU_CONSOLE_URL);
+    const method = await openExternalUrl(BAIDU_CONSOLE_URL, { isMobileApp: Platform.isMobileApp });
     const text = method !== 'none'
       ? '已打开百度网盘开放平台；完成实名认证并创建应用后，将 AppKey / AppSecret 填入上方。'
       : `无法自动打开浏览器，请手动访问 ${BAIDU_CONSOLE_URL} 创建应用。`;
@@ -600,11 +612,14 @@ class BaiduAuthModal extends Modal {
     this.refreshAuthUrl();
     const url = this.urlBox?.value.trim() || getBaiduAuthorizationUrl(appKey);
     // Start the external open synchronously within the click gesture.
-    const openPromise = openExternalUrl(url);
+    const openPromise = openExternalUrl(url, { isMobileApp: Platform.isMobileApp });
     const method = await openPromise;
+    const mobileTip = Platform.isMobileApp
+      ? '手机端可在系统浏览器或应用内浏览器完成授权，再复制授权码切回 Obsidian 粘贴。'
+      : '';
     const text = method !== 'none'
-      ? '已请求打开系统浏览器中的百度授权页；登录同意后复制页面给出的 Code 粘贴到下方。若没有弹出，请点「复制链接」。'
-      : '无法自动打开浏览器，请点「复制链接」粘贴到浏览器打开。';
+      ? `已请求打开系统浏览器中的百度授权页；登录同意后复制页面给出的 Code 粘贴到下方。若没有弹出，请点「复制链接」。${mobileTip}`
+      : `无法自动打开浏览器，请点「复制链接」粘贴到浏览器打开。${mobileTip}`;
     this.statusEl?.setText(text);
     new Notice(method !== 'none' ? '已打开百度授权网页，请登录并同意授权' : '无法自动打开浏览器，请点「复制链接」', 8000);
   }

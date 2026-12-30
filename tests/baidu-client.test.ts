@@ -300,3 +300,35 @@ test('superfile2 ranged download uses 120s timeout and retries transient HTTP er
     assert.equal(request.timeoutMs, 120_000);
   }
 });
+
+test('read reuses short-lived parent listing and invalidates it after write/delete', async () => {
+  const root = '/apps/obsidian-dual-sync';
+  const dlink = 'https://d.pcs.baidu.com/file/abc?fid=1';
+  let listCalls = 0;
+  const http = new MockHttp((request) => {
+    if (request.url.includes('method=list')) {
+      listCalls += 1;
+      return { body: { errno: 0, list: [
+        { fs_id: 7, path: `${root}/objects/aa/x.blob`, size: 5, isdir: 0 },
+        { fs_id: 8, path: `${root}/objects/aa/y.blob`, size: 5, isdir: 0 },
+      ] } };
+    }
+    if (request.url.includes('method=filemetas')) return { body: { errno: 0, list: [{ fs_id: 7, dlink }] } };
+    if (request.url.startsWith(dlink)) return { body: 'hello' };
+    if (request.url.includes('method=precreate')) return { body: { errno: 0, return_type: 2 } };
+    if (request.url.includes('opera=delete')) return { body: { errno: 0 } };
+    throw new Error(`unexpected request: ${request.url}`);
+  });
+  const provider = new BaiduCloudProvider(http, providerOptions());
+  assert.equal(new TextDecoder().decode(await provider.read('objects/aa/x.blob')), 'hello');
+  assert.equal(new TextDecoder().decode(await provider.read('objects/aa/x.blob')), 'hello');
+  assert.equal(listCalls, 1, 'parent listing is reused within TTL');
+
+  await provider.write('objects/aa/z.blob', enc('hello'));
+  assert.equal(new TextDecoder().decode(await provider.read('objects/aa/x.blob')), 'hello');
+  assert.equal(listCalls, 2, 'write invalidates cached parent listing');
+
+  await provider.delete('objects/aa/x.blob');
+  assert.equal(new TextDecoder().decode(await provider.read('objects/aa/x.blob')), 'hello');
+  assert.equal(listCalls, 3, 'delete invalidates cached parent listing');
+});

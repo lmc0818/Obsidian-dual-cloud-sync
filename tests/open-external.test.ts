@@ -94,3 +94,25 @@ test('openExternalUrl falls back to anchor click when browser APIs block popups'
   assert.equal(clicked, true);
   assert.equal(target, '_external');
 });
+
+test('openExternalUrl skips Electron and uses _blank in the mobile app', async () => {
+  const calls: string[] = [];
+  await withGlobals({
+    window: {
+      require: (id: string) => {
+        calls.push(`require:${id}`);
+        return undefined;
+      },
+      open: (_url: string, target: string) => {
+        calls.push(target);
+        return target === '_blank' ? {} : null;
+      },
+    },
+  }, async () => {
+    assert.equal(
+      await openExternalUrl('https://pan.baidu.com/union', { isMobileApp: true }),
+      'external',
+    );
+  });
+  assert.deepEqual(calls, ['_blank']);
+});

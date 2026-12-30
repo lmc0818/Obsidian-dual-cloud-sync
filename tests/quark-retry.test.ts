@@ -93,3 +93,53 @@ test('listing reduces page size after transient server errors', async () => {
   assert.ok(sizes.length >= 2);
   assert.ok(sizes[sizes.length - 1] < sizes[0], 'page size should back off after a 5xx');
 });
+
+test('transient HTTP 500 on file/delete is retried idempotently', async () => {
+  let deleteCalls = 0;
+  let deleted = false;
+  const http = new MockHttp((request) => {
+    const url = new URL(request.url);
+    if (url.pathname.endsWith('/file') && request.method === 'POST') return { body: ok({ fid: 'root-fid' }) };
+    if (url.pathname.endsWith('/file/sort')) {
+      const list = deleted ? [] : [{ fid: 'f1', file_name: 'a.md', dir: 0, size: 3 }];
+      return { body: ok({ list, total: list.length }) };
+    }
+    if (url.pathname.endsWith('/file/delete')) {
+      deleteCalls += 1;
+      if (deleteCalls === 1) return { status: 500, body: { code: 500 } };
+      deleted = true;
+      return { body: ok({ task_id: 'task-del' }) };
+    }
+    throw new Error(`unexpected request ${request.method} ${url.pathname}`);
+  });
+  const provider = new QuarkCloudProvider(http, options());
+  await provider.delete('a.md');
+  assert.equal(deleteCalls, 2, 'a transient 500 on delete must be retried');
+  assert.deepEqual(await provider.listAll(), []);
+});
+
+test('delete succeeds when a retried 500 was already applied server-side', async () => {
+  let deleteCalls = 0;
+  let deleted = false;
+  const http = new MockHttp((request) => {
+    const url = new URL(request.url);
+    if (url.pathname.endsWith('/file') && request.method === 'POST') return { body: ok({ fid: 'root-fid' }) };
+    if (url.pathname.endsWith('/file/sort')) {
+      const list = deleted ? [] : [{ fid: 'f1', file_name: 'a.md', dir: 0, size: 3 }];
+      return { body: ok({ list, total: list.length }) };
+    }
+    if (url.pathname.endsWith('/file/delete')) {
+      deleteCalls += 1;
+      if (deleteCalls === 1) {
+        deleted = true;
+        return { status: 500, body: { code: 500 } };
+      }
+      return { status: 200, body: { code: 'FILE_NOT_EXIST', status: 200 } };
+    }
+    throw new Error(`unexpected request ${request.method} ${url.pathname}`);
+  });
+  const provider = new QuarkCloudProvider(http, options());
+  await provider.delete('a.md');
+  assert.equal(deleteCalls, 2, 'already-missing target should end the retry loop as success');
+  assert.deepEqual(await provider.listAll(), []);
+});

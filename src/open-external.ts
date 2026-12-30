@@ -1,5 +1,10 @@
 export type ExternalOpenMethod = 'shell' | 'external' | 'window' | 'anchor' | 'none';
 
+export interface ExternalOpenOptions {
+  /** True in Obsidian's Capacitor mobile app; never attempts Electron access. */
+  isMobileApp?: boolean;
+}
+
 interface ElectronShell {
   shell?: {
     openExternal?: (url: string) => unknown;
@@ -28,15 +33,18 @@ function electronShell(): ElectronShell | undefined {
 }
 
 /**
- * Open an HTTPS URL in the OS default browser.
- * Electron's shell.openExternal bypasses Obsidian's window-open handler, which
- * can block window.open / <a target="_blank"> inside plugin modals.
+ * Open an HTTPS URL in the OS default browser (desktop) or the system / in-app
+ * browser (mobile). Electron's shell.openExternal is used only on desktop where
+ * it bypasses Obsidian's window-open handler; mobile WebViews never touch it.
  */
-export async function openExternalUrl(url: string): Promise<ExternalOpenMethod> {
+export async function openExternalUrl(
+  url: string,
+  options: ExternalOpenOptions = {},
+): Promise<ExternalOpenMethod> {
   const parsed = new URL(url);
   if (parsed.protocol !== 'https:') throw new Error('仅允许打开 HTTPS 链接');
 
-  const shell = electronShell();
+  const shell = options.isMobileApp === true ? undefined : electronShell();
   if (shell?.shell?.openExternal) {
     try {
       const result = await shell.shell.openExternal(url);
@@ -46,9 +54,11 @@ export async function openExternalUrl(url: string): Promise<ExternalOpenMethod> 
     }
   }
 
-  // Obsidian's window.open handler recognizes `_external` as "open in the OS browser".
+  // Desktop Obsidian recognizes `_external` as "open in the OS browser".
+  // Mobile Obsidian handles `_blank` via the system browser or Web viewer.
+  const preferredTarget = options.isMobileApp === true ? '_blank' : '_external';
   try {
-    const popup = window.open(url, '_external');
+    const popup = window.open(url, preferredTarget);
     if (popup) return 'external';
   } catch {
     // Fall through to _blank.
@@ -64,7 +74,7 @@ export async function openExternalUrl(url: string): Promise<ExternalOpenMethod> 
   try {
     const link = document.createElement('a');
     link.href = url;
-    link.target = '_external';
+    link.target = preferredTarget;
     link.rel = 'noopener noreferrer';
     link.click();
     return 'anchor';

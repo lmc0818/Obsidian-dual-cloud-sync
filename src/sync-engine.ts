@@ -95,9 +95,13 @@ export interface PreparedSync {
   /** Configuration fingerprint used to validate a persisted resume checkpoint. */
   readonly resumeFingerprint?: string;
   readonly resumeCheckpoint?: ResumeCheckpoint;
+  /** All syncable local + cloud paths seen at plan time (no file contents). */
+  readonly knownPaths: string[];
   /** Lightweight directory listings captured at plan time (no file contents). */
   readonly scanEntries: Array<{ path: string; size: number; mtime?: number }>;
   readonly scanRemote: CloudObject[];
+  /** Content codec used for the plaintext baseline MD5 hint. */
+  readonly codecId?: string;
 }
 
 function checkCancel(hooks: SyncHooks): void {
@@ -127,16 +131,20 @@ export async function prepareSync(options: EngineOptions & SyncHooks): Promise<P
     if (!isSyncablePath(file.path, file.size, io.configDir, options.excludePatterns, options.maxFileBytes)) continue;
     const base = state.snapshots[pathKey(file.path)];
     // Incremental pass: a file whose size and mtime did not change since the last
-    // successful sync keeps its baseline hash without reading the bytes again.
+    // verified checkpoint keeps its baseline hash without reading the bytes again.
+    // `verifiedAt` covers files that succeeded in an interrupted pass, so falling
+    // back from a resume checkpoint does not re-hash already completed files.
+    const trustedAt = Math.max(state.lastSyncedAt ?? 0, state.resume?.verifiedAt ?? 0);
     const unchangedSinceSync = !!base
       && base.size === file.size
-      && state.lastSyncedAt !== null
+      && trustedAt > 0
       && file.mtime !== undefined
-      && file.mtime <= state.lastSyncedAt;
+      && file.mtime <= trustedAt;
     if (unchangedSinceSync && codec.id === 'plaintext') {
       localFiles.push({
         path: file.path,
         hash: base.hash,
+        md5: base.md5,
         size: file.size,
         mtime: file.mtime,
       });
@@ -180,7 +188,7 @@ export async function prepareSync(options: EngineOptions & SyncHooks): Promise<P
     readRemote: async (path) => {
       checkCancel(options);
       compares += 1;
-      options.onScan?.({ phase: 'compare', path, completed: compares, total: compares, discovered: remote.length });
+      options.onScan?.({ phase: 'compare', path, completed: compares, total: remote.length, discovered: remote.length });
       return provider.read(path);
     },
   });
@@ -198,8 +206,10 @@ export async function prepareSync(options: EngineOptions & SyncHooks): Promise<P
     provider, state, io, plan, tasks: plan.tasks, startedAt, now,
     clock: options.now === undefined ? 'wall' : 'injected',
     resumeFingerprint,
+    knownPaths: [...new Set([...localFiles.map((file) => file.path), ...remote.map((object) => object.path)])],
     scanEntries: entries,
     scanRemote: remote,
+    codecId: codec.id,
   };
 }
 
@@ -224,7 +234,12 @@ export async function executeSync(prepared: PreparedSync, hooks: SyncHooks = {})
   // Start from the committed baseline, not plan.nextSnapshots: only update each
   // path's baseline after its real operation succeeds, so a failure part-way
   // through a pass never claims files that were not applied yet.
-  const snapshot = (hash: string, size: number): MirrorSnapshot => ({ hash, size });
+  const plaintext = (prepared.codecId ?? 'plaintext') === 'plaintext';
+  const snapshot = (hash: string, bytes: Uint8Array): MirrorSnapshot => ({
+    hash,
+    size: bytes.byteLength,
+    ...(plaintext ? { md5: md5Hex(bytes) } : {}),
+  });
   const touched = new Set<string>();
   const commit = (key: string, value?: MirrorSnapshot) => {
     if (value) {
@@ -248,15 +263,18 @@ export async function executeSync(prepared: PreparedSync, hooks: SyncHooks = {})
     const overallCompleted = checkpointBaseCompleted + completed;
     const remaining = stripCachedBytes(plan.operations.slice(completed));
     if (!state.resume) state.resume = { uploads: {} };
+    const updatedAt = prepared.clock === 'injected' ? prepared.now : Date.now();
     state.resume.checkpoint = {
       fingerprint: prepared.resumeFingerprint,
       pendingPaths: computePendingPaths(remaining, prepared.scanEntries, prepared.scanRemote),
+      knownPaths: prepared.knownPaths,
       operations: remaining,
       completed: overallCompleted,
       total: checkpointTotal,
       startedAt: checkpointStartedAt,
-      updatedAt: Date.now(),
+      updatedAt,
     };
+    state.resume.verifiedAt = updatedAt;
     await hooks.onCheckpoint?.({ completed: overallCompleted, total: checkpointTotal, remaining });
   };
 
@@ -275,14 +293,14 @@ export async function executeSync(prepared: PreparedSync, hooks: SyncHooks = {})
     if (op.kind === 'upload') {
       await provider.write(op.path, payload!, { overwrite: true });
       const hash = await sha256Hex(payload!);
-      commit(key, snapshot(hash, payload!.byteLength));
+      commit(key, snapshot(hash, payload!));
       summary.uploaded += 1;
       report(op.path, op.action, op.message);
       await checkpoint();
     } else if (op.kind === 'download') {
       const applied = await io.writeAtomic(op.path, payload!, op.expectedLocalHash);
       if (applied) {
-        commit(key, snapshot(op.expectedRemoteHash ?? await sha256Hex(payload!), payload!.byteLength));
+        commit(key, snapshot(op.expectedRemoteHash ?? await sha256Hex(payload!), payload!));
         summary.downloaded += 1;
         report(op.path, op.action, op.message);
         await checkpoint();
@@ -329,8 +347,9 @@ export async function executeSync(prepared: PreparedSync, hooks: SyncHooks = {})
   }
   // The full pass completed: clear the resume queue but keep any in-flight
   // upload sessions (they are cleared by the provider once each file commits).
-  if (state.resume?.checkpoint) {
+  if (state.resume && (state.resume.checkpoint || state.resume.verifiedAt !== undefined)) {
     delete state.resume.checkpoint;
+    delete state.resume.verifiedAt;
     await hooks.onCheckpoint?.({ completed: checkpointTotal, total: checkpointTotal, remaining: [] });
   }
   // Commit at sync completion (or the injected test clock) so mtime and remote

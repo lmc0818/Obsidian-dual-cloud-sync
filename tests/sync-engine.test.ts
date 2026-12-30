@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { sha256Hex } from '../src/hash.ts';
+import { md5Hex, sha256Hex } from '../src/hash.ts';
 import { executeSync, prepareSync, runSync, SyncCancelledError, type ApplyProgress, type SyncTaskItem } from '../src/sync-engine.ts';
 import type { CloudProvider } from '../src/types.ts';
 import { dec, emptyState, enc, MemoryCloud, MemoryVault } from './helpers.ts';
@@ -191,7 +191,9 @@ test('per-file checkpoints survive a mid-pass failure and the retry skips comple
     /百度分片上传超时/,
   );
   assert.equal(checkpoints, 1, 'only the completed file is checkpointed');
-  assert.deepEqual(state.snapshots['notes/a.md'], { hash: await sha256Hex(enc('AAA')), size: 3 });
+  assert.deepEqual(state.snapshots['notes/a.md'], {
+    hash: await sha256Hex(enc('AAA')), size: 3, md5: md5Hex(enc('AAA')),
+  });
   assert.equal(state.snapshots['notes/b.md'], undefined, 'failed file must not be claimed');
   assert.equal(state.snapshots['notes/c.md'], undefined, 'untouched file must not be claimed');
   assert.equal(state.lastSyncedAt, null, 'full-pass timestamp is committed only on a complete pass');
@@ -236,7 +238,9 @@ test('cancellation keeps checkpoints for files completed before the stop', async
     SyncCancelledError,
   );
   assert.equal(checkpoints, 1);
-  assert.deepEqual(state.snapshots['notes/a.md'], { hash: await sha256Hex(enc('AAA')), size: 3 });
+  assert.deepEqual(state.snapshots['notes/a.md'], {
+    hash: await sha256Hex(enc('AAA')), size: 3, md5: md5Hex(enc('AAA')),
+  });
   assert.equal(state.snapshots['notes/b.md'], undefined);
   assert.equal(state.lastSyncedAt, null);
 });
@@ -305,4 +309,30 @@ test('incremental sync avoids cloud downloads when the provider omits MD5', asyn
   assert.equal(idle.uploaded + idle.downloaded + idle.deleted, 0);
   assert.equal(vault.readCalls - localReads, 0);
   assert.equal(cloud.readCalls - cloudReads, 0, 'unchanged baseline files need no remote content fetch');
+});
+
+test('persisted baseline MD5 avoids cloud downloads and compare progress uses remote count', async () => {
+  const cloud = new MemoryCloud();
+  const vault = new MemoryVault();
+  const state = emptyState();
+  vault.set('notes/a.md', 'AAA', 1000);
+  await engine(cloud, state, vault, 'device-a', 1000);
+  assert.equal(state.snapshots['notes/a.md']?.md5, md5Hex(enc('AAA')), 'baseline should persist MD5');
+
+  // Simulate Baidu server_mtime drifting ahead of the local lastSyncedAt.
+  // Equal provider MD5 must still short-circuit without downloading remote bytes.
+  cloud.updatedAt.set('notes/a.md', 9000);
+  const scans: Array<{ phase: string; completed: number; total: number }> = [];
+  const localReads = vault.readCalls;
+  const cloudReads = cloud.readCalls;
+  await runSync({
+    provider: cloud, state, io: vault, deviceId: 'device-a',
+    excludePatterns: [], maxFileBytes: 1024 * 1024, now: 10_000,
+    onScan: (progress) => scans.push(progress),
+  });
+  assert.equal(vault.readCalls - localReads, 0, 'unchanged local file reuses baseline');
+  assert.equal(cloud.readCalls - cloudReads, 0, 'equal provider MD5 must avoid cloud download');
+  for (const scan of scans) {
+    if (scan.phase === 'compare') assert.equal(scan.total, cloud.files.size);
+  }
 });

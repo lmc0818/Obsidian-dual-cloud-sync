@@ -577,9 +577,8 @@ export default class DualCloudSyncPlugin extends Plugin {
       ? `${this.settings.baidu.remoteBasePath || '/'}`
       : `${this.settings.quark.remoteDirName || 'Obsidian Dual Sync'}/`;
 
-    const progressNotice = new SyncProgressNotice(() => this.openCloudRibbon(), {
-      statusBarEl: this.syncStatusBar,
-    });
+    if (!this.syncStatusBar) return;
+    const progressNotice = new SyncProgressNotice(this.syncStatusBar);
     progressNotice.show('等待确认同步…');
     try {
       await runInteractiveSync({

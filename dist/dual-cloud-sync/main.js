@@ -4483,10 +4483,6 @@ function percentOf(completed, total) {
 function progressPrefix(phase) {
   return phase === "scan" ? "\u626B\u63CF\u4E2D" : phase === "apply" ? "\u540C\u6B65\u4E2D" : "\u51C6\u5907\u540C\u6B65";
 }
-function formatProgressLabel(progress) {
-  const detail = progress.detail ? ` \xB7 ${progress.detail}` : "";
-  return `${progressPrefix(progress.phase)} ${clampPercent(progress.percent)}%${detail}\uFF08\u70B9\u51FB\u67E5\u770B\u540C\u6B65\u8FDB\u5EA6\uFF09`;
-}
 function formatStatusBarLabel(progress) {
   return `\u2601 ${progressPrefix(progress.phase)} ${clampPercent(progress.percent)}%`;
 }
@@ -4513,41 +4509,15 @@ function progressFromApply(value) {
 
 // src/progress-notice.ts
 var SyncProgressNotice = class {
-  constructor(onClick, options = {}) {
-    this.onClick = onClick;
-    this.root = null;
-    this.textEl = null;
-    this.fillEl = null;
-    this.statusBarEl = options.statusBarEl ?? null;
-    this.statusBarDefault = this.statusBarEl?.getText() ?? "";
+  constructor(statusBarEl) {
+    this.statusBarEl = statusBarEl;
+    this.defaultText = statusBarEl.getText();
   }
   show(label = "\u51C6\u5907\u540C\u6B65\u2026") {
-    if (this.root) return;
-    const root = document.body.createDiv("dcs-progress-toast");
-    root.setAttribute("role", "button");
-    root.setAttribute("tabindex", "0");
-    root.setAttribute("title", "\u70B9\u51FB\u67E5\u770B\u540C\u6B65\u8FDB\u5EA6");
-    root.addEventListener("click", (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-      this.onClick();
-    });
-    root.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" || event.key === " ") {
-        event.preventDefault();
-        this.onClick();
-      }
-    });
-    this.root = root;
-    this.textEl = root.createDiv("dcs-progress-toast-text");
-    const track = root.createDiv("dcs-progress-toast-track");
-    this.fillEl = track.createDiv("dcs-progress-toast-fill");
-    this.render(label, 0);
+    this.statusBarEl.setText(`\u2601 ${label}`);
   }
   update(snapshot) {
-    if (!this.root) this.show();
-    this.render(formatProgressLabel(snapshot), snapshot.percent);
-    this.statusBarEl?.setText(formatStatusBarLabel(snapshot));
+    this.statusBarEl.setText(formatStatusBarLabel(snapshot));
   }
   updateScan(progress) {
     this.update(progressFromScan(progress));
@@ -4556,15 +4526,7 @@ var SyncProgressNotice = class {
     this.update(progressFromApply(progress));
   }
   hide() {
-    this.root?.remove();
-    this.root = null;
-    this.textEl = null;
-    this.fillEl = null;
-    this.statusBarEl?.setText(this.statusBarDefault);
-  }
-  render(label, percent) {
-    this.textEl?.setText(label);
-    this.fillEl?.setCssStyles({ width: `${clampPercent(percent)}%` });
+    this.statusBarEl.setText(this.defaultText);
   }
 };
 
@@ -6516,9 +6478,8 @@ var DualCloudSyncPlugin = class extends import_obsidian6.Plugin {
   /** Manual sync uses the four-step confirmation flow; automatic sync stays silent. */
   async runManualSync(providerId) {
     const remoteDirLabel = providerId === "baidu" ? `${this.settings.baidu.remoteBasePath || "/"}` : `${this.settings.quark.remoteDirName || "Obsidian Dual Sync"}/`;
-    const progressNotice = new SyncProgressNotice(() => this.openCloudRibbon(), {
-      statusBarEl: this.syncStatusBar
-    });
+    if (!this.syncStatusBar) return;
+    const progressNotice = new SyncProgressNotice(this.syncStatusBar);
     progressNotice.show("\u7B49\u5F85\u786E\u8BA4\u540C\u6B65\u2026");
     try {
       await runInteractiveSync({

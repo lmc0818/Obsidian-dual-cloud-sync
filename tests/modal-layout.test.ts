@@ -69,7 +69,7 @@ test('ribbon cloud icon opens an action chooser for sync or remote list', () => 
   const chooser = readFileSync(new URL('../src/cloud-action-modal.ts', import.meta.url), 'utf8');
   assert.match(main, /addRibbonIcon\('cloud', 'Dual Cloud Sync：选择同步或查看远端清单', openCloudRibbon\)/);
   assert.match(main, /openCloudRibbon\(\): void \{[\s\S]*resolveRibbonAction\(session\?\.isActive\(\)/);
-  assert.match(main, /new SyncProgressNotice\(\(\) => this\.openCloudRibbon\(\), \{[\s\S]*statusBarEl: this\.syncStatusBar/);
+  assert.match(main, /new SyncProgressNotice\(this\.syncStatusBar\)/);
   assert.match(main, /this\.syncStatusBar = this\.addStatusBarItem\(\)/);
   assert.match(main, /this\.syncStatusBar\.addEventListener\('click', openCloudRibbon\)/);
   assert.match(main, /openCloudActionModal\(\): void/);

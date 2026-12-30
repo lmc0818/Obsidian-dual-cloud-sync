@@ -59,14 +59,11 @@ button.cta{background:var(--accent);color:var(--accent-text);border-color:var(--
 .qr-actions{display:flex;justify-content:center;gap:8px;margin-bottom:10px}
 .dcs-modal-field{display:flex;flex-direction:column;gap:4px;flex:1 1 180px}
 .dcs-modal-field label{font-size:11px;color:var(--muted)}
-.toast{position:fixed;right:24px;bottom:24px;background:var(--card);color:var(--text);border:1px solid var(--border);border-left:3px solid var(--accent);border-radius:6px;padding:10px 14px;font-size:12px;display:none;z-index:30;max-width:420px}
+.toast{position:fixed;right:24px;bottom:40px;background:var(--card);color:var(--text);border:1px solid var(--border);border-left:3px solid var(--accent);border-radius:6px;padding:10px 14px;font-size:12px;display:none;z-index:30;max-width:420px}
 .toast.show{display:block}
-.sync-progress-toast{position:fixed;right:24px;bottom:70px;background:var(--card);color:var(--text);border:1px solid var(--border);border-left:3px solid var(--accent);border-radius:6px;padding:10px 14px;font-size:12px;display:none;z-index:29;max-width:420px;min-width:260px;cursor:pointer}
-.sync-progress-toast.show{display:block}
-.sync-progress-toast:hover{border-color:var(--accent)}
-.sync-progress-toast-text{display:block;overflow-wrap:anywhere}
-.sync-progress-toast-track{height:4px;margin-top:7px;border-radius:2px;background:var(--border);overflow:hidden}
-.sync-progress-toast-fill{height:100%;background:var(--accent);transition:width 160ms ease}
+.preview-status-bar{position:fixed;left:0;right:0;bottom:0;height:26px;background:var(--surface);border-top:1px solid var(--border);display:flex;align-items:center;justify-content:flex-end;gap:16px;padding:0 14px;font-size:11px;color:var(--muted);z-index:25}
+.status-bar-sync{cursor:pointer;color:var(--text)}
+.status-bar-sync:hover{color:var(--accent)}
 .provider-pick{display:flex;align-items:center;gap:10px;margin:10px 0 6px;font-size:12px;color:var(--muted)}
 .provider-pick select{flex:1;max-width:280px;background:var(--input);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:5px 9px;font:inherit;font-size:12px}
 .action-card{border:1px solid var(--border);border-radius:8px;padding:12px 14px;margin:10px 0;cursor:pointer;background:var(--card)}
@@ -353,9 +350,8 @@ button.cta{background:var(--accent);color:var(--accent-text);border-color:var(--
   </div>
 </div>
 <div class="toast" id="toast"></div>
-<div class="sync-progress-toast" id="sync-progress-toast" title="点击查看同步进度" onclick="openRunningFromToast()">
-  <span class="sync-progress-toast-text" id="sync-progress-text">等待确认同步…</span>
-  <div class="sync-progress-toast-track"><div class="sync-progress-toast-fill" id="sync-progress-fill" style="width:0%"></div></div>
+<div class="preview-status-bar">
+  <span class="status-bar-sync" id="status-bar-sync" title="点击查看同步进度" onclick="openRunningFromToast()">☁ 双云同步</span>
 </div>
 
 <script>
@@ -378,13 +374,10 @@ function append(level,msg){logs.unshift('['+now()+'] ['+provider+'/'+level+'] '+
 function openRunningFromToast(){
   if(syncTimer) document.getElementById('sync-running-modal').classList.add('open');
 }
-function showProgressToast(pct,path){
-  const el=document.getElementById('sync-progress-toast');
-  document.getElementById('sync-progress-text').textContent=`同步中 ${pct}% · ${path}（点击查看同步进度）`;
-  document.getElementById('sync-progress-fill').style.width=pct+'%';
-  el.classList.add('show');
+function showProgressToast(pct){
+  document.getElementById('status-bar-sync').textContent=`☁ 同步中 ${pct}%`;
 }
-function hideProgressToast(){document.getElementById('sync-progress-toast').classList.remove('show');}
+function hideProgressToast(){document.getElementById('status-bar-sync').textContent='☁ 双云同步';}
 function openCloudActionModal(){
   if(syncTimer){document.getElementById('sync-running-modal').classList.add('open');return;}
   document.getElementById('cloud-action-provider').value=provider;
@@ -417,6 +410,7 @@ function openSyncConfirm(){
   if(sel){const idx=SYNC_MODES.findIndex(m=>m.id===sel.value);if(idx>=0)syncMode=idx;}
   document.getElementById('confirm-dir').textContent=provider==='baidu'?'/LMC Notes/':'/Obsidian Dual Sync/';
   renderSyncMode();
+  document.getElementById('status-bar-sync').textContent='☁ 等待确认同步…';
   document.getElementById('sync-confirm-modal').classList.add('open');
 }
 function renderSyncMode(){
@@ -465,7 +459,7 @@ function startSyncRunning(){
     document.getElementById('running-pct').textContent=pct+'%';
     document.getElementById('running-fill').style.width=pct+'%';
     document.getElementById('running-path').textContent=path;
-    showProgressToast(pct,path);
+    showProgressToast(pct);
   };
   paint();
   clearInterval(syncTimer);
@@ -538,7 +532,7 @@ function importPairing(){
   append('info','配置导入成功：凭据与目录设置已应用，本机设备标识与同步基线保持不变');
   toast('配置导入成功（预览数据）');
 }
-function closeModal(id){document.getElementById(id).classList.remove('open');}
+function closeModal(id){document.getElementById(id).classList.remove('open');if(id==='sync-confirm-modal'&&!syncTimer)hideProgressToast();}
 document.querySelectorAll('.overlay').forEach(el=>el.addEventListener('click',e=>{if(e.target===el)el.classList.remove('open');}));
 append('warn','首次同步需手动执行；自动同步已跳过，请先在测试库手动确认首次同步');
 if (new URLSearchParams(location.search).get('action') === '1') openCloudActionModal();

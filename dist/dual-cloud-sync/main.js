@@ -4907,9 +4907,12 @@ async function buildMirrorPlan(input) {
     let remoteHash;
     let cachedBytes;
     const hashProvesEqual = !!remoteFile && !!localFile && !!remoteFile.hash && !!localFile.md5 && remoteFile.hash.toLowerCase() === localFile.md5.toLowerCase();
-    const remoteEditedSinceSync = !!remoteFile && !!base && remoteFile.updatedAt !== void 0 && input.lastSyncedAt !== void 0 && input.lastSyncedAt !== null && remoteFile.updatedAt >= input.lastSyncedAt;
+    const remoteEditedSinceSync = !!remoteFile && !!base && remoteFile.updatedAt !== void 0 && input.lastSyncedAt !== void 0 && input.lastSyncedAt !== null && remoteFile.updatedAt > input.lastSyncedAt;
+    const localUnchanged = !!base && !!localFile && localFile.hash === base.hash && localFile.size === base.size;
+    const remoteUnchanged = !!base && !!remoteFile && remoteFile.size === base.size && !remoteEditedSinceSync;
+    const bothUnchanged = localUnchanged && remoteUnchanged;
     const listOnly = mode === "upload-list-only";
-    const needRemoteHash = !listOnly && !!remoteFile && !hashProvesEqual && (!base || remoteFile.size !== base.size || !!localFile || remoteEditedSinceSync || mode === "receive-restore");
+    const needRemoteHash = !listOnly && !!remoteFile && !hashProvesEqual && (!bothUnchanged || mode === "receive-restore") && (!base || remoteFile.size !== base.size || !!localFile || remoteEditedSinceSync || mode === "receive-restore");
     if (hashProvesEqual && localFile) {
       remoteHash = localFile.hash;
     } else if (remoteFile && needRemoteHash) {
@@ -5183,6 +5186,17 @@ async function prepareSync(options) {
       discovered: localFiles.length
     });
     if (!isSyncablePath(file.path, file.size, io.configDir, options.excludePatterns, options.maxFileBytes)) continue;
+    const base = state.snapshots[pathKey(file.path)];
+    const unchangedSinceSync = !!base && base.size === file.size && state.lastSyncedAt !== null && file.mtime !== void 0 && file.mtime <= state.lastSyncedAt;
+    if (unchangedSinceSync && codec.id === "plaintext") {
+      localFiles.push({
+        path: file.path,
+        hash: base.hash,
+        size: file.size,
+        mtime: file.mtime
+      });
+      continue;
+    }
     const bytes = await io.read(file.path);
     const hash = await codec.contentHash(bytes);
     localFiles.push({
@@ -5223,7 +5237,7 @@ async function prepareSync(options) {
   });
   checkCancel(options);
   options.onPlan?.(plan.tasks);
-  return { provider, state, io, plan, tasks: plan.tasks, startedAt, now };
+  return { provider, state, io, plan, tasks: plan.tasks, startedAt, now, clock: options.now === void 0 ? "wall" : "injected" };
 }
 async function executeSync(prepared, hooks = {}) {
   const { provider, state, io, plan } = prepared;
@@ -5301,7 +5315,7 @@ async function executeSync(prepared, hooks = {}) {
     }
   }
   state.snapshots = committed;
-  state.lastSyncedAt = Date.now();
+  state.lastSyncedAt = prepared.clock === "injected" ? prepared.now : Date.now();
   state.initialSyncConfirmed = true;
   state.pendingConflictNotice = summary.conflicts;
   summary.durationMs = Date.now() - prepared.startedAt;

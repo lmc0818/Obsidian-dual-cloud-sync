@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { executeSync, prepareSync, runSync, SyncCancelledError, type ApplyProgress, type SyncTaskItem } from '../src/sync-engine.ts';
-import { dec, emptyState, MemoryCloud, MemoryVault } from './helpers.ts';
+import { dec, emptyState, enc, MemoryCloud, MemoryVault } from './helpers.ts';
 
 function engine(provider: MemoryCloud, state: ReturnType<typeof emptyState>, io: MemoryVault, deviceId: string, now = 1000) {
   provider.now = now;
@@ -154,4 +154,70 @@ test('cancellation during apply aborts without committing the sync baseline', as
   );
   assert.equal(Object.keys(state.snapshots).length, 0, 'cancelled sync must not commit baseline');
   assert.equal(dec(vault.files.get('notes/x.md')!), 'X');
+});
+
+test('subsequent syncs reuse the baseline and never re-read unchanged local files', async () => {
+  const cloud = new MemoryCloud();
+  const vault = new MemoryVault();
+  const state = emptyState();
+
+  vault.set('notes/a.md', 'AAAA', 1000);
+  vault.set('notes/b.md', 'BBBB', 1000);
+  const first = await engine(cloud, state, vault, 'device-a', 1000);
+  assert.equal(first.uploaded, 2);
+  assert.ok(vault.readCalls >= 2, 'first sync reads and hashes every file');
+
+  const readsBeforeIdle = vault.readCalls;
+  const cloudReadsBeforeIdle = cloud.readCalls;
+  const idle = await engine(cloud, state, vault, 'device-a', 2000);
+  assert.equal(idle.uploaded + idle.downloaded + idle.deleted, 0);
+  assert.equal(vault.readCalls - readsBeforeIdle, 0, 'unchanged files must not be read on later syncs');
+  assert.equal(cloud.readCalls - cloudReadsBeforeIdle, 0, 'unchanged files must not be re-downloaded');
+
+  // Same-size local edit must still be detected by mtime + hash.
+  vault.set('notes/a.md', 'CCCC', 3000);
+  const readsBeforeEdit = vault.readCalls;
+  const edited = await engine(cloud, state, vault, 'device-a', 3000);
+  assert.equal(edited.uploaded, 1);
+  assert.equal(vault.readCalls - readsBeforeEdit, 2, 'only the changed file is read (hash + upload payload)');
+  assert.equal(dec(cloud.files.get('notes/a.md')!), 'CCCC');
+});
+
+test('incremental sync still detects remote edits and deletions', async () => {
+  const cloud = new MemoryCloud();
+  const vault = new MemoryVault();
+  const state = emptyState();
+
+  vault.set('notes/a.md', 'AAAA', 1000);
+  vault.set('notes/b.md', 'BBBB', 1000);
+  await engine(cloud, state, vault, 'device-a', 1000);
+
+  cloud.files.set('notes/a.md', enc('REMOTE_NEW'));
+  cloud.updatedAt.set('notes/a.md', 2500);
+  const pulled = await engine(cloud, state, vault, 'device-a', 2500);
+  assert.equal(pulled.downloaded, 1);
+  assert.equal(dec(vault.files.get('notes/a.md')!), 'REMOTE_NEW');
+
+  cloud.files.delete('notes/b.md');
+  cloud.updatedAt.delete('notes/b.md');
+  const deleted = await engine(cloud, state, vault, 'device-a', 3000);
+  assert.equal(deleted.deleted, 1);
+  assert.equal(vault.files.has('notes/b.md'), false);
+});
+
+test('incremental sync avoids cloud downloads when the provider omits MD5', async () => {
+  const cloud = new MemoryCloud();
+  const vault = new MemoryVault();
+  const state = emptyState();
+
+  vault.set('notes/a.md', 'AAAA', 1000);
+  await engine(cloud, state, vault, 'device-a', 1000);
+  cloud.omitHash = true;
+
+  const localReads = vault.readCalls;
+  const cloudReads = cloud.readCalls;
+  const idle = await engine(cloud, state, vault, 'device-a', 2000);
+  assert.equal(idle.uploaded + idle.downloaded + idle.deleted, 0);
+  assert.equal(vault.readCalls - localReads, 0);
+  assert.equal(cloud.readCalls - cloudReads, 0, 'unchanged baseline files need no remote content fetch');
 });

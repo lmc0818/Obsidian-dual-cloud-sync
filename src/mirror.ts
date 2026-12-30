@@ -143,9 +143,17 @@ export async function buildMirrorPlan(input: MirrorPlanInput): Promise<MirrorPla
     const remoteEditedSinceSync = !!remoteFile && !!base
       && remoteFile.updatedAt !== undefined
       && input.lastSyncedAt !== undefined && input.lastSyncedAt !== null
-      && remoteFile.updatedAt >= input.lastSyncedAt;
+      && remoteFile.updatedAt > input.lastSyncedAt;
+    const localUnchanged = !!base && !!localFile
+      && localFile.hash === base.hash && localFile.size === base.size;
+    const remoteUnchanged = !!base && !!remoteFile
+      && remoteFile.size === base.size && !remoteEditedSinceSync;
+    const bothUnchanged = localUnchanged && remoteUnchanged;
     const listOnly = mode === 'upload-list-only';
-    const needRemoteHash = !listOnly && !!remoteFile && !hashProvesEqual && (
+    // When both sides still match the committed baseline, no content hash or remote
+    // download is needed: reuse the baseline hash directly.
+    const needRemoteHash = !listOnly && !!remoteFile && !hashProvesEqual
+      && (!bothUnchanged || mode === 'receive-restore') && (
       !base
       || remoteFile.size !== base.size
       || !!localFile

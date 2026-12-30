@@ -24,6 +24,7 @@ export class MemoryCloud implements CloudProvider {
   readonly files = new Map<string, Uint8Array>();
   readonly updatedAt = new Map<string, number>();
   readCalls = 0;
+  omitHash = false;
   now = 1000;
 
   async checkConnection(): Promise<AccountInfo> { return { accountId: 'test-account' }; }
@@ -33,7 +34,7 @@ export class MemoryCloud implements CloudProvider {
       path,
       size: data.byteLength,
       updatedAt: this.updatedAt.get(path),
-      hash: md5Hex(data),
+      hash: this.omitHash ? undefined : md5Hex(data),
     }));
   }
   async read(relativePath: string): Promise<Uint8Array> {
@@ -61,6 +62,7 @@ export class MemoryVault implements VaultIO {
   readonly configDir = '.obsidian';
   readonly files = new Map<string, Uint8Array>();
   readonly mtimes = new Map<string, number>();
+  readCalls = 0;
   now = 1000;
 
   async listFiles(): Promise<Array<{ path: string; size: number; mtime?: number }>> {
@@ -71,6 +73,7 @@ export class MemoryVault implements VaultIO {
     }));
   }
   async read(path: string): Promise<Uint8Array> {
+    this.readCalls += 1;
     const data = this.files.get(path);
     if (!data) throw new Error(`missing local file: ${path}`);
     return data.slice();

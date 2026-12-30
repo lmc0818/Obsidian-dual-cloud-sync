@@ -73,6 +73,8 @@ export interface PreparedSync {
   readonly tasks: SyncTaskItem[];
   readonly startedAt: number;
   readonly now: number;
+  /** Wall clock for production; injected logical clock for deterministic tests. */
+  readonly clock: 'wall' | 'injected';
 }
 
 function checkCancel(hooks: SyncHooks): void {
@@ -100,6 +102,23 @@ export async function prepareSync(options: EngineOptions & SyncHooks): Promise<P
       discovered: localFiles.length,
     });
     if (!isSyncablePath(file.path, file.size, io.configDir, options.excludePatterns, options.maxFileBytes)) continue;
+    const base = state.snapshots[pathKey(file.path)];
+    // Incremental pass: a file whose size and mtime did not change since the last
+    // successful sync keeps its baseline hash without reading the bytes again.
+    const unchangedSinceSync = !!base
+      && base.size === file.size
+      && state.lastSyncedAt !== null
+      && file.mtime !== undefined
+      && file.mtime <= state.lastSyncedAt;
+    if (unchangedSinceSync && codec.id === 'plaintext') {
+      localFiles.push({
+        path: file.path,
+        hash: base.hash,
+        size: file.size,
+        mtime: file.mtime,
+      });
+      continue;
+    }
     const bytes = await io.read(file.path);
     const hash = await codec.contentHash(bytes);
     localFiles.push({
@@ -144,7 +163,7 @@ export async function prepareSync(options: EngineOptions & SyncHooks): Promise<P
   });
   checkCancel(options);
   options.onPlan?.(plan.tasks);
-  return { provider, state, io, plan, tasks: plan.tasks, startedAt, now };
+  return { provider, state, io, plan, tasks: plan.tasks, startedAt, now, clock: options.now === undefined ? 'wall' : 'injected' };
 }
 
 /** Phase 2: apply real folder/file operations, then commit the local baseline. */
@@ -231,7 +250,9 @@ export async function executeSync(prepared: PreparedSync, hooks: SyncHooks = {})
 
   // Commit baseline only when the full pass completed without cancellation or conflict-copy errors.
   state.snapshots = committed;
-  state.lastSyncedAt = Date.now();
+  // Commit at sync completion (or the injected test clock) so mtime and remote
+  // updatedAt from the just-finished pass are not mistaken for later edits.
+  state.lastSyncedAt = prepared.clock === 'injected' ? prepared.now : Date.now();
   state.initialSyncConfirmed = true;
   state.pendingConflictNotice = summary.conflicts;
   summary.durationMs = Date.now() - prepared.startedAt;

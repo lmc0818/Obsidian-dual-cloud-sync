@@ -839,28 +839,51 @@
   line-height: 1.55;
 }
 
-/* Bottom-right clickable sync progress toast (Nutstore-style). */
-.dcs-progress-notice {
-  min-width: 260px;
-  max-width: 420px;
-}
-
-.dcs-progress-notice-body {
+/* Nutstore-style bottom-right status bar item and floating progress toast.
+   Obsidian's native Notice container is anchored to the top-right corner, so
+   this indicator uses its own fixed bottom-right overlay. */
+.status-bar-item.dcs-status-sync {
   cursor: pointer;
+  color: var(--text-normal);
 }
 
-.dcs-progress-notice-body:hover .dcs-progress-notice-text {
+.status-bar-item.dcs-status-sync:hover {
   color: var(--interactive-accent);
 }
 
-.dcs-progress-notice-text {
+.dcs-progress-toast {
+  position: fixed;
+  right: 18px;
+  bottom: calc(var(--status-bar-height, 24px) + 16px);
+  z-index: var(--layer-notice, 50);
+  min-width: 260px;
+  max-width: 420px;
+  padding: 10px 14px;
+  border: 1px solid var(--background-modifier-border);
+  border-left: 3px solid var(--interactive-accent);
+  border-radius: 8px;
+  background: var(--background-primary);
+  box-shadow: 0 6px 24px var(--background-modifier-box-shadow, rgba(0, 0, 0, 0.2));
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+.dcs-progress-toast:hover {
+  border-color: var(--interactive-accent);
+}
+
+.dcs-progress-toast:hover .dcs-progress-toast-text {
+  color: var(--interactive-accent);
+}
+
+.dcs-progress-toast-text {
   display: block;
   font-size: var(--font-ui-smaller);
   line-height: 1.45;
   overflow-wrap: anywhere;
 }
 
-.dcs-progress-notice-track {
+.dcs-progress-toast-track {
   height: 4px;
   margin-top: 7px;
   border-radius: 2px;
@@ -868,7 +891,7 @@
   overflow: hidden;
 }
 
-.dcs-progress-notice-fill {
+.dcs-progress-toast-fill {
   height: 100%;
   background: var(--interactive-accent);
   transition: width 160ms ease;

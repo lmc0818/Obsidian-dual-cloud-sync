@@ -48,7 +48,7 @@ __export(main_exports, {
   default: () => DualCloudSyncPlugin
 });
 module.exports = __toCommonJS(main_exports);
-var import_obsidian7 = require("obsidian");
+var import_obsidian6 = require("obsidian");
 
 // src/provider.ts
 function assertAllowedUrl(url, allowedHosts, allowedSuffixes = []) {
@@ -4469,9 +4469,6 @@ async function openExternalUrl(url) {
   }
 }
 
-// src/progress-notice.ts
-var import_obsidian4 = require("obsidian");
-
 // src/progress-notice-core.ts
 function resolveRibbonAction(syncActive) {
   return syncActive ? "reveal-sync" : "choose-action";
@@ -4483,10 +4480,15 @@ function clampPercent(value) {
 function percentOf(completed, total) {
   return total > 0 ? clampPercent(completed / total * 100) : 0;
 }
+function progressPrefix(phase) {
+  return phase === "scan" ? "\u626B\u63CF\u4E2D" : phase === "apply" ? "\u540C\u6B65\u4E2D" : "\u51C6\u5907\u540C\u6B65";
+}
 function formatProgressLabel(progress) {
-  const prefix = progress.phase === "scan" ? "\u626B\u63CF\u4E2D" : progress.phase === "apply" ? "\u540C\u6B65\u4E2D" : "\u51C6\u5907\u540C\u6B65";
   const detail = progress.detail ? ` \xB7 ${progress.detail}` : "";
-  return `${prefix} ${clampPercent(progress.percent)}%${detail}\uFF08\u70B9\u51FB\u67E5\u770B\u540C\u6B65\u8FDB\u5EA6\uFF09`;
+  return `${progressPrefix(progress.phase)} ${clampPercent(progress.percent)}%${detail}\uFF08\u70B9\u51FB\u67E5\u770B\u540C\u6B65\u8FDB\u5EA6\uFF09`;
+}
+function formatStatusBarLabel(progress) {
+  return `\u2601 ${progressPrefix(progress.phase)} ${clampPercent(progress.percent)}%`;
 }
 function progressFromScan(value) {
   const phaseText = value.phase === "local" ? "\u672C\u5730" : value.phase === "remote" ? "\u8FDC\u7AEF" : "\u4E8B\u4EF6";
@@ -4511,37 +4513,41 @@ function progressFromApply(value) {
 
 // src/progress-notice.ts
 var SyncProgressNotice = class {
-  constructor(onClick) {
+  constructor(onClick, options = {}) {
     this.onClick = onClick;
-    this.notice = null;
+    this.root = null;
+    this.textEl = null;
+    this.fillEl = null;
+    this.statusBarEl = options.statusBarEl ?? null;
+    this.statusBarDefault = this.statusBarEl?.getText() ?? "";
   }
   show(label = "\u51C6\u5907\u540C\u6B65\u2026") {
-    if (this.notice) return;
-    const notice = new import_obsidian4.Notice("", 0);
-    notice.containerEl.addClass("dcs-progress-notice");
-    const target = notice.messageEl;
-    target.addClass("dcs-progress-notice-body");
-    target.setAttribute("role", "button");
-    target.setAttribute("tabindex", "0");
-    target.setAttribute("title", "\u70B9\u51FB\u67E5\u770B\u540C\u6B65\u8FDB\u5EA6");
-    target.addEventListener("pointerdown", (event) => event.stopPropagation());
-    target.addEventListener("click", (event) => {
+    if (this.root) return;
+    const root = document.body.createDiv("dcs-progress-toast");
+    root.setAttribute("role", "button");
+    root.setAttribute("tabindex", "0");
+    root.setAttribute("title", "\u70B9\u51FB\u67E5\u770B\u540C\u6B65\u8FDB\u5EA6");
+    root.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
       this.onClick();
     });
-    target.addEventListener("keydown", (event) => {
+    root.addEventListener("keydown", (event) => {
       if (event.key === "Enter" || event.key === " ") {
         event.preventDefault();
         this.onClick();
       }
     });
-    this.notice = notice;
+    this.root = root;
+    this.textEl = root.createDiv("dcs-progress-toast-text");
+    const track = root.createDiv("dcs-progress-toast-track");
+    this.fillEl = track.createDiv("dcs-progress-toast-fill");
     this.render(label, 0);
   }
   update(snapshot) {
-    if (!this.notice) this.show();
+    if (!this.root) this.show();
     this.render(formatProgressLabel(snapshot), snapshot.percent);
+    this.statusBarEl?.setText(formatStatusBarLabel(snapshot));
   }
   updateScan(progress) {
     this.update(progressFromScan(progress));
@@ -4550,22 +4556,20 @@ var SyncProgressNotice = class {
     this.update(progressFromApply(progress));
   }
   hide() {
-    this.notice?.hide();
-    this.notice = null;
+    this.root?.remove();
+    this.root = null;
+    this.textEl = null;
+    this.fillEl = null;
+    this.statusBarEl?.setText(this.statusBarDefault);
   }
   render(label, percent) {
-    if (!this.notice) return;
-    const el = this.notice.messageEl;
-    el.empty();
-    el.createSpan({ cls: "dcs-progress-notice-text", text: label });
-    const track = el.createDiv("dcs-progress-notice-track");
-    const fill = track.createDiv("dcs-progress-notice-fill");
-    fill.setCssStyles({ width: `${clampPercent(percent)}%` });
+    this.textEl?.setText(label);
+    this.fillEl?.setCssStyles({ width: `${clampPercent(percent)}%` });
   }
 };
 
 // src/settings.ts
-var import_obsidian5 = require("obsidian");
+var import_obsidian4 = require("obsidian");
 
 // src/sync-modes.ts
 var SYNC_MODES = [
@@ -4652,7 +4656,7 @@ function getSyncModeDefinition(id) {
 
 // src/settings.ts
 var BAIDU_CONSOLE_URL = "https://pan.baidu.com/union";
-var DualCloudSyncSettingTab = class extends import_obsidian5.PluginSettingTab {
+var DualCloudSyncSettingTab = class extends import_obsidian4.PluginSettingTab {
   constructor(app, plugin) {
     super(app, plugin);
     this.plugin = plugin;
@@ -4673,7 +4677,7 @@ var DualCloudSyncSettingTab = class extends import_obsidian5.PluginSettingTab {
     this.addPairingSection();
   }
   addProviderSection() {
-    new import_obsidian5.Setting(this.containerEl).setName("\u4E91\u76D8\u540E\u7AEF").setDesc("\u540C\u4E00\u77E5\u8BC6\u5E93\u7684\u6240\u6709\u8BBE\u5907\u5FC5\u987B\u9009\u62E9\u76F8\u540C\u540E\u7AEF\u4E0E\u76F8\u540C\u4E91\u7AEF\u76EE\u5F55\u3002").addDropdown((dropdown) => dropdown.addOption("baidu", "\u767E\u5EA6\u7F51\u76D8\uFF08\u5B98\u65B9 OpenAPI\uFF09").addOption("quark", "\u5938\u514B\u7F51\u76D8\uFF08Web API\uFF09").setValue(this.plugin.settings.provider).onChange(async (value) => {
+    new import_obsidian4.Setting(this.containerEl).setName("\u4E91\u76D8\u540E\u7AEF").setDesc("\u540C\u4E00\u77E5\u8BC6\u5E93\u7684\u6240\u6709\u8BBE\u5907\u5FC5\u987B\u9009\u62E9\u76F8\u540C\u540E\u7AEF\u4E0E\u76F8\u540C\u4E91\u7AEF\u76EE\u5F55\u3002").addDropdown((dropdown) => dropdown.addOption("baidu", "\u767E\u5EA6\u7F51\u76D8\uFF08\u5B98\u65B9 OpenAPI\uFF09").addOption("quark", "\u5938\u514B\u7F51\u76D8\uFF08Web API\uFF09").setValue(this.plugin.settings.provider).onChange(async (value) => {
       this.plugin.settings.provider = value;
       await this.plugin.saveSettings();
       this.display();
@@ -4686,43 +4690,43 @@ var DualCloudSyncSettingTab = class extends import_obsidian5.PluginSettingTab {
       cls: "dual-cloud-sync-hint",
       text: "\u9700\u5728\u767E\u5EA6\u5F00\u653E\u5E73\u53F0\u521B\u5EFA\u4E2A\u4EBA\u5F00\u53D1\u8005\u5E94\u7528\u5E76\u5F00\u901A basic, netdisk \u6743\u9650\uFF1Ahttps://pan.baidu.com/union/console/applist\u3002AppSecret \u4E0E\u4EE4\u724C\u4FDD\u5B58\u5728\u672C\u673A SecretStorage\u3002"
     });
-    new import_obsidian5.Setting(card).setName("AppKey").addText((text) => text.setPlaceholder("\u767E\u5EA6\u5F00\u653E\u5E73\u53F0 AppKey").setValue(this.plugin.settings.baidu.appKey).onChange(async (value) => {
+    new import_obsidian4.Setting(card).setName("AppKey").addText((text) => text.setPlaceholder("\u767E\u5EA6\u5F00\u653E\u5E73\u53F0 AppKey").setValue(this.plugin.settings.baidu.appKey).onChange(async (value) => {
       this.plugin.settings.baidu.appKey = value.trim();
       await this.plugin.saveSettings();
     }));
-    new import_obsidian5.Setting(card).setName("AppSecret").addText((text) => {
+    new import_obsidian4.Setting(card).setName("AppSecret").addText((text) => {
       text.inputEl.type = "password";
       text.setPlaceholder("\u767E\u5EA6\u5F00\u653E\u5E73\u53F0 SecretKey").setValue(this.plugin.credentials.getBaiduSecret()).onChange(async (value) => {
         await this.plugin.credentials.setBaiduSecret(value.trim());
       });
     });
-    new import_obsidian5.Setting(card).setName("1. \u6253\u5F00\u7F51\u9875\u6388\u6743\u5E76\u5151\u6362").setDesc("\u5728\u5F39\u7A97\u4E2D\u586B\u5199 AppKey / AppSecret \u5E76\u6253\u5F00\u767E\u5EA6\u5B98\u65B9\u6388\u6743\u9875\uFF08\u540C\u65F6\u663E\u793A\u53EF\u590D\u5236\u7684\u7F51\u9875\u5730\u5740\uFF09\uFF1B\u767B\u5F55\u540C\u610F\u540E\u7C98\u8D34\u9875\u9762\u7ED9\u51FA\u7684 Code\uFF0C\u81EA\u52A8\u5151\u6362\u5E76\u4FDD\u5B58 Token\u3002").addButton((button) => button.setButtonText("\u6253\u5F00\u6388\u6743\u7F51\u9875").setCta().onClick(() => {
+    new import_obsidian4.Setting(card).setName("1. \u6253\u5F00\u7F51\u9875\u6388\u6743\u5E76\u5151\u6362").setDesc("\u5728\u5F39\u7A97\u4E2D\u586B\u5199 AppKey / AppSecret \u5E76\u6253\u5F00\u767E\u5EA6\u5B98\u65B9\u6388\u6743\u9875\uFF08\u540C\u65F6\u663E\u793A\u53EF\u590D\u5236\u7684\u7F51\u9875\u5730\u5740\uFF09\uFF1B\u767B\u5F55\u540C\u610F\u540E\u7C98\u8D34\u9875\u9762\u7ED9\u51FA\u7684 Code\uFF0C\u81EA\u52A8\u5151\u6362\u5E76\u4FDD\u5B58 Token\u3002").addButton((button) => button.setButtonText("\u6253\u5F00\u6388\u6743\u7F51\u9875").setCta().onClick(() => {
       new BaiduAuthModal(this.app, this.plugin, () => this.display()).open();
     }));
     let code = "";
-    new import_obsidian5.Setting(card).setName("2. \u5907\u7528\uFF1A\u624B\u52A8\u5151\u6362 Token").setDesc("\u82E5\u6D4F\u89C8\u5668\u8DF3\u8F6C\u6216\u5F39\u7A97\u4E0D\u53EF\u7528\uFF0C\u53EF\u5728\u6B64\u76F4\u63A5\u7C98\u8D34\u6388\u6743\u7801 Code \u5B8C\u6210\u5151\u6362\u3002").addText((text) => text.setPlaceholder("\u7C98\u8D34\u6388\u6743\u7801 Code").setValue(code).onChange((value) => {
+    new import_obsidian4.Setting(card).setName("2. \u5907\u7528\uFF1A\u624B\u52A8\u5151\u6362 Token").setDesc("\u82E5\u6D4F\u89C8\u5668\u8DF3\u8F6C\u6216\u5F39\u7A97\u4E0D\u53EF\u7528\uFF0C\u53EF\u5728\u6B64\u76F4\u63A5\u7C98\u8D34\u6388\u6743\u7801 Code \u5B8C\u6210\u5151\u6362\u3002").addText((text) => text.setPlaceholder("\u7C98\u8D34\u6388\u6743\u7801 Code").setValue(code).onChange((value) => {
       code = value.trim();
     })).addButton((button) => button.setButtonText("\u786E\u8BA4\u6388\u6743").onClick(async () => {
       try {
         await this.plugin.connectBaidu(code);
-        new import_obsidian5.Notice("\u767E\u5EA6\u7F51\u76D8\u6388\u6743\u6210\u529F");
+        new import_obsidian4.Notice("\u767E\u5EA6\u7F51\u76D8\u6388\u6743\u6210\u529F");
         this.display();
       } catch (error) {
-        new import_obsidian5.Notice(`\u767E\u5EA6\u6388\u6743\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`);
+        new import_obsidian4.Notice(`\u767E\u5EA6\u6388\u6743\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`);
       }
     }));
-    new import_obsidian5.Setting(card).setName("\u6D4B\u8BD5\u8FDE\u63A5").addButton((button) => button.setButtonText("\u6D4B\u8BD5").onClick(async () => {
+    new import_obsidian4.Setting(card).setName("\u6D4B\u8BD5\u8FDE\u63A5").addButton((button) => button.setButtonText("\u6D4B\u8BD5").onClick(async () => {
       button.setDisabled(true).setButtonText("\u6D4B\u8BD5\u4E2D\u2026");
       try {
         const info = await this.plugin.testConnection();
-        new import_obsidian5.Notice(`\u8FDE\u63A5\u6210\u529F\uFF1A${info.displayName ?? info.accountId ?? "\u767E\u5EA6\u7F51\u76D8"}`);
+        new import_obsidian4.Notice(`\u8FDE\u63A5\u6210\u529F\uFF1A${info.displayName ?? info.accountId ?? "\u767E\u5EA6\u7F51\u76D8"}`);
       } catch (error) {
-        new import_obsidian5.Notice(`\u8FDE\u63A5\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`);
+        new import_obsidian4.Notice(`\u8FDE\u63A5\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`);
       } finally {
         button.setDisabled(false).setButtonText("\u6D4B\u8BD5");
       }
     }));
-    new import_obsidian5.Setting(card).setName("\u7F51\u76D8\u7AEF\u6839\u76EE\u5F55").setDesc("\u4E3A\u5F53\u524D\u77E5\u8BC6\u5E93\u6307\u5B9A\u4E13\u7528\u76EE\u5F55\uFF0C\u4E0D\u540C\u77E5\u8BC6\u5E93\u5FC5\u987B\u4F7F\u7528\u4E0D\u540C\u76EE\u5F55\u3002\u767E\u5EA6\u5F00\u653E\u5E73\u53F0\u5E94\u7528\u53EA\u80FD\u8BFB\u5199 /apps/<\u5F00\u653E\u5E73\u53F0\u5E94\u7528\u540D\u79F0>/ \u4E0B\u7684\u76EE\u5F55\uFF0C\u8BF7\u628A\u5B83\u586B\u8FDB\u53BB\uFF08\u4F8B\u5982 /apps/obsidian-dual-sync\uFF09\u3002").addText((text) => text.setPlaceholder("/apps/obsidian-dual-sync").setValue(this.plugin.settings.baidu.remoteBasePath).onChange(async (value) => {
+    new import_obsidian4.Setting(card).setName("\u7F51\u76D8\u7AEF\u6839\u76EE\u5F55").setDesc("\u4E3A\u5F53\u524D\u77E5\u8BC6\u5E93\u6307\u5B9A\u4E13\u7528\u76EE\u5F55\uFF0C\u4E0D\u540C\u77E5\u8BC6\u5E93\u5FC5\u987B\u4F7F\u7528\u4E0D\u540C\u76EE\u5F55\u3002\u767E\u5EA6\u5F00\u653E\u5E73\u53F0\u5E94\u7528\u53EA\u80FD\u8BFB\u5199 /apps/<\u5F00\u653E\u5E73\u53F0\u5E94\u7528\u540D\u79F0>/ \u4E0B\u7684\u76EE\u5F55\uFF0C\u8BF7\u628A\u5B83\u586B\u8FDB\u53BB\uFF08\u4F8B\u5982 /apps/obsidian-dual-sync\uFF09\u3002").addText((text) => text.setPlaceholder("/apps/obsidian-dual-sync").setValue(this.plugin.settings.baidu.remoteBasePath).onChange(async (value) => {
       this.plugin.settings.baidu.remoteBasePath = value.trim();
       await this.plugin.saveSettings();
     }));
@@ -4734,21 +4738,21 @@ var DualCloudSyncSettingTab = class extends import_obsidian5.PluginSettingTab {
       cls: "dual-cloud-sync-hint",
       text: "\u5938\u514B\u4F7F\u7528\u975E\u5B98\u65B9 Web API\uFF0C\u63A5\u53E3\u4E0E\u767B\u5F55\u65B9\u5F0F\u53EF\u80FD\u53D8\u52A8\u3002\u4F1A\u8BDD Cookie \u4EC5\u4FDD\u5B58\u5728\u672C\u673A SecretStorage\uFF0C\u4EC5\u53D1\u5F80\u5938\u514B\u5B98\u65B9 HTTPS \u57DF\u540D\u3002"
     });
-    new import_obsidian5.Setting(card).setName("\u4E8C\u7EF4\u7801\u626B\u7801\u767B\u5F55").setDesc("\u5F39\u7A97\u5185\u663E\u793A\u53EF\u626B\u63CF\u7684\u4E8C\u7EF4\u7801\u5E76\u81EA\u52A8\u68C0\u67E5\u626B\u7801\u7ED3\u679C\uFF0C\u786E\u8BA4\u540E\u81EA\u52A8\u4FDD\u5B58\u4F1A\u8BDD\uFF1B\u82E5\u5F53\u524D\u73AF\u5883\u65E0\u6CD5\u63D0\u53D6 Cookie\uFF0C\u8BF7\u6539\u7528\u4E0B\u65B9\u624B\u52A8\u7C98\u8D34 Cookie\u3002").addButton((button) => button.setButtonText("\u751F\u6210\u4E8C\u7EF4\u7801").setCta().onClick(async () => {
+    new import_obsidian4.Setting(card).setName("\u4E8C\u7EF4\u7801\u626B\u7801\u767B\u5F55").setDesc("\u5F39\u7A97\u5185\u663E\u793A\u53EF\u626B\u63CF\u7684\u4E8C\u7EF4\u7801\u5E76\u81EA\u52A8\u68C0\u67E5\u626B\u7801\u7ED3\u679C\uFF0C\u786E\u8BA4\u540E\u81EA\u52A8\u4FDD\u5B58\u4F1A\u8BDD\uFF1B\u82E5\u5F53\u524D\u73AF\u5883\u65E0\u6CD5\u63D0\u53D6 Cookie\uFF0C\u8BF7\u6539\u7528\u4E0B\u65B9\u624B\u52A8\u7C98\u8D34 Cookie\u3002").addButton((button) => button.setButtonText("\u751F\u6210\u4E8C\u7EF4\u7801").setCta().onClick(async () => {
       try {
         await this.plugin.startQuarkQrLogin(() => this.display());
       } catch (error) {
-        new import_obsidian5.Notice(`\u751F\u6210\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`);
+        new import_obsidian4.Notice(`\u751F\u6210\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`);
       }
     })).addButton((button) => button.setButtonText("\u7ACB\u5373\u68C0\u67E5\u626B\u7801\u72B6\u6001").onClick(async () => {
       try {
         const cookie = await this.plugin.confirmQuarkQrLogin();
         if (cookie) this.display();
       } catch (error) {
-        new import_obsidian5.Notice(`\u626B\u7801\u786E\u8BA4\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`);
+        new import_obsidian4.Notice(`\u626B\u7801\u786E\u8BA4\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`);
       }
     }));
-    new import_obsidian5.Setting(card).setName("\u624B\u52A8\u7C98\u8D34 Cookie").setDesc("\u4ECE\u5938\u514B\u7F51\u9875\u7248\u8BF7\u6C42\u4E2D\u590D\u5236 Cookie \u5934\uFF0C\u4EC5\u4FDD\u7559 __ \u5F00\u5934\u7684\u4F1A\u8BDD\u5B57\u6BB5\u3002").addText((text) => {
+    new import_obsidian4.Setting(card).setName("\u624B\u52A8\u7C98\u8D34 Cookie").setDesc("\u4ECE\u5938\u514B\u7F51\u9875\u7248\u8BF7\u6C42\u4E2D\u590D\u5236 Cookie \u5934\uFF0C\u4EC5\u4FDD\u7559 __ \u5F00\u5934\u7684\u4F1A\u8BDD\u5B57\u6BB5\u3002").addText((text) => {
       text.inputEl.type = "password";
       text.setPlaceholder("__pus=...; __puus=...").setValue(this.plugin.credentials.getQuarkCookie());
       text.inputEl.dataset.dcsCookieInput = "true";
@@ -4757,24 +4761,24 @@ var DualCloudSyncSettingTab = class extends import_obsidian5.PluginSettingTab {
       const raw = input?.value ?? "";
       try {
         await this.plugin.connectQuarkCookie(raw);
-        new import_obsidian5.Notice("\u5938\u514B Cookie \u5DF2\u4FDD\u5B58");
+        new import_obsidian4.Notice("\u5938\u514B Cookie \u5DF2\u4FDD\u5B58");
         this.display();
       } catch (error) {
-        new import_obsidian5.Notice(`Cookie \u65E0\u6548\uFF1A${error instanceof Error ? error.message : String(error)}`);
+        new import_obsidian4.Notice(`Cookie \u65E0\u6548\uFF1A${error instanceof Error ? error.message : String(error)}`);
       }
     }));
-    new import_obsidian5.Setting(card).setName("\u6D4B\u8BD5\u8FDE\u63A5").addButton((button) => button.setButtonText("\u6D4B\u8BD5").onClick(async () => {
+    new import_obsidian4.Setting(card).setName("\u6D4B\u8BD5\u8FDE\u63A5").addButton((button) => button.setButtonText("\u6D4B\u8BD5").onClick(async () => {
       button.setDisabled(true).setButtonText("\u6D4B\u8BD5\u4E2D\u2026");
       try {
         const info = await this.plugin.testConnection();
-        new import_obsidian5.Notice(`\u8FDE\u63A5\u6210\u529F\uFF1A${info.displayName ?? info.accountId ?? "\u5938\u514B\u7F51\u76D8"}`);
+        new import_obsidian4.Notice(`\u8FDE\u63A5\u6210\u529F\uFF1A${info.displayName ?? info.accountId ?? "\u5938\u514B\u7F51\u76D8"}`);
       } catch (error) {
-        new import_obsidian5.Notice(`\u8FDE\u63A5\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`);
+        new import_obsidian4.Notice(`\u8FDE\u63A5\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`);
       } finally {
         button.setDisabled(false).setButtonText("\u6D4B\u8BD5");
       }
     }));
-    new import_obsidian5.Setting(card).setName("\u7F51\u76D8\u7AEF\u6839\u76EE\u5F55\u540D").setDesc("\u5728\u5938\u514B\u7F51\u76D8\u300C\u6211\u7684\u6587\u4EF6\u300D\u6839\u76EE\u5F55\u4E0B\u521B\u5EFA\u7684\u4E13\u7528\u6587\u4EF6\u5939\u540D\u3002").addText((text) => text.setPlaceholder("Obsidian Dual Sync").setValue(this.plugin.settings.quark.remoteDirName).onChange(async (value) => {
+    new import_obsidian4.Setting(card).setName("\u7F51\u76D8\u7AEF\u6839\u76EE\u5F55\u540D").setDesc("\u5728\u5938\u514B\u7F51\u76D8\u300C\u6211\u7684\u6587\u4EF6\u300D\u6839\u76EE\u5F55\u4E0B\u521B\u5EFA\u7684\u4E13\u7528\u6587\u4EF6\u5939\u540D\u3002").addText((text) => text.setPlaceholder("Obsidian Dual Sync").setValue(this.plugin.settings.quark.remoteDirName).onChange(async (value) => {
       this.plugin.settings.quark.remoteDirName = value.trim();
       await this.plugin.saveSettings();
     }));
@@ -4782,11 +4786,11 @@ var DualCloudSyncSettingTab = class extends import_obsidian5.PluginSettingTab {
   addCommonSection() {
     const card = this.containerEl.createDiv("dual-cloud-sync-setting-card");
     card.createEl("h3", { text: "\u540C\u6B65\u8BBE\u7F6E" });
-    new import_obsidian5.Setting(card).setName("\u8BBE\u5907\u540D\u79F0").addText((text) => text.setValue(this.plugin.settings.deviceName).onChange(async (value) => {
+    new import_obsidian4.Setting(card).setName("\u8BBE\u5907\u540D\u79F0").addText((text) => text.setValue(this.plugin.settings.deviceName).onChange(async (value) => {
       this.plugin.settings.deviceName = value.trim();
       await this.plugin.saveSettings();
     }));
-    new import_obsidian5.Setting(card).setName("\u9ED8\u8BA4\u540C\u6B65\u65B9\u5F0F").setDesc("\u624B\u52A8\u540C\u6B65\u65F6\u53EF\u5728\u300C\u540C\u6B65\u786E\u8BA4\u300D\u5F39\u7A97\u4E2D\u6539\u9009\uFF0C\u52FE\u9009\u300C\u4EC5\u5BF9\u672C\u6B21\u751F\u6548\u300D\u5373\u4E0D\u4FEE\u6539\u6B64\u9ED8\u8BA4\u503C\u3002").addDropdown((select) => {
+    new import_obsidian4.Setting(card).setName("\u9ED8\u8BA4\u540C\u6B65\u65B9\u5F0F").setDesc("\u624B\u52A8\u540C\u6B65\u65F6\u53EF\u5728\u300C\u540C\u6B65\u786E\u8BA4\u300D\u5F39\u7A97\u4E2D\u6539\u9009\uFF0C\u52FE\u9009\u300C\u4EC5\u5BF9\u672C\u6B21\u751F\u6548\u300D\u5373\u4E0D\u4FEE\u6539\u6B64\u9ED8\u8BA4\u503C\u3002").addDropdown((select) => {
       for (const mode of SYNC_MODES) select.addOption(mode.id, mode.label);
       return select.setValue(this.plugin.settings.syncMode).onChange(async (value) => {
         if (!isSyncMode(value)) return;
@@ -4794,33 +4798,33 @@ var DualCloudSyncSettingTab = class extends import_obsidian5.PluginSettingTab {
         await this.plugin.saveSettings();
       });
     });
-    new import_obsidian5.Setting(card).setName("\u542F\u52A8\u65F6\u81EA\u52A8\u540C\u6B65").addToggle((toggle) => toggle.setValue(this.plugin.settings.syncOnStartup).onChange(async (value) => {
+    new import_obsidian4.Setting(card).setName("\u542F\u52A8\u65F6\u81EA\u52A8\u540C\u6B65").addToggle((toggle) => toggle.setValue(this.plugin.settings.syncOnStartup).onChange(async (value) => {
       this.plugin.settings.syncOnStartup = value;
       await this.plugin.saveSettings();
       this.plugin.rescheduleAutoSync();
     }));
-    new import_obsidian5.Setting(card).setName("\u5B9A\u65F6\u540C\u6B65\u95F4\u9694\uFF08\u5206\u949F\uFF0C0 \u8868\u793A\u5173\u95ED\uFF09").addText((text) => text.setValue(String(this.plugin.settings.autoSyncIntervalMinutes)).onChange(async (value) => {
+    new import_obsidian4.Setting(card).setName("\u5B9A\u65F6\u540C\u6B65\u95F4\u9694\uFF08\u5206\u949F\uFF0C0 \u8868\u793A\u5173\u95ED\uFF09").addText((text) => text.setValue(String(this.plugin.settings.autoSyncIntervalMinutes)).onChange(async (value) => {
       const parsed = Number(value);
       this.plugin.settings.autoSyncIntervalMinutes = Number.isFinite(parsed) ? Math.max(0, Math.min(1440, Math.floor(parsed))) : 0;
       await this.plugin.saveSettings();
       this.plugin.rescheduleAutoSync();
     }));
-    new import_obsidian5.Setting(card).setName("\u7F16\u8F91\u540E\u9632\u6296\u540C\u6B65\u5EF6\u8FDF\uFF08\u79D2\uFF0C0 \u8868\u793A\u5173\u95ED\uFF09").addText((text) => text.setValue(String(this.plugin.settings.syncOnModifyDebounceSeconds)).onChange(async (value) => {
+    new import_obsidian4.Setting(card).setName("\u7F16\u8F91\u540E\u9632\u6296\u540C\u6B65\u5EF6\u8FDF\uFF08\u79D2\uFF0C0 \u8868\u793A\u5173\u95ED\uFF09").addText((text) => text.setValue(String(this.plugin.settings.syncOnModifyDebounceSeconds)).onChange(async (value) => {
       const parsed = Number(value);
       this.plugin.settings.syncOnModifyDebounceSeconds = Number.isFinite(parsed) ? Math.max(0, Math.min(600, Math.floor(parsed))) : 0;
       await this.plugin.saveSettings();
       this.plugin.rescheduleAutoSync();
     }));
-    new import_obsidian5.Setting(card).setName("\u5355\u6587\u4EF6\u5927\u5C0F\u4E0A\u9650\uFF08MB\uFF09").setDesc("\u8D85\u8FC7\u4E0A\u9650\u7684\u6587\u4EF6\u4E0D\u4F1A\u4E0A\u4F20\u6216\u4E0B\u8F7D\u3002").addText((text) => text.setValue(String(Math.round(this.plugin.settings.maxFileBytes / (1024 * 1024)))).onChange(async (value) => {
+    new import_obsidian4.Setting(card).setName("\u5355\u6587\u4EF6\u5927\u5C0F\u4E0A\u9650\uFF08MB\uFF09").setDesc("\u8D85\u8FC7\u4E0A\u9650\u7684\u6587\u4EF6\u4E0D\u4F1A\u4E0A\u4F20\u6216\u4E0B\u8F7D\u3002").addText((text) => text.setValue(String(Math.round(this.plugin.settings.maxFileBytes / (1024 * 1024)))).onChange(async (value) => {
       const mb = Number(value);
       this.plugin.settings.maxFileBytes = Number.isFinite(mb) && mb > 0 ? Math.min(1024, Math.max(1, Math.floor(mb))) * 1024 * 1024 : 50 * 1024 * 1024;
       await this.plugin.saveSettings();
     }));
-    new import_obsidian5.Setting(card).setName("\u9996\u6B21\u540C\u6B65\u9700\u624B\u52A8\u786E\u8BA4").setDesc("\u9996\u6B21\u5728\u65B0\u4E91\u7AEF\u76EE\u5F55\u540C\u6B65\u524D\u5FC5\u987B\u5148\u624B\u52A8\u6267\u884C\u4E00\u6B21\uFF0C\u9632\u6B62\u8BEF\u5C06\u7A7A\u5E93\u8986\u76D6\u4E91\u7AEF\u6216\u628A\u4E91\u7AEF\u5185\u5BB9\u94FA\u6EE1\u672C\u5730\u3002").addToggle((toggle) => toggle.setValue(this.plugin.settings.confirmBeforeFirstSync).onChange(async (value) => {
+    new import_obsidian4.Setting(card).setName("\u9996\u6B21\u540C\u6B65\u9700\u624B\u52A8\u786E\u8BA4").setDesc("\u9996\u6B21\u5728\u65B0\u4E91\u7AEF\u76EE\u5F55\u540C\u6B65\u524D\u5FC5\u987B\u5148\u624B\u52A8\u6267\u884C\u4E00\u6B21\uFF0C\u9632\u6B62\u8BEF\u5C06\u7A7A\u5E93\u8986\u76D6\u4E91\u7AEF\u6216\u628A\u4E91\u7AEF\u5185\u5BB9\u94FA\u6EE1\u672C\u5730\u3002").addToggle((toggle) => toggle.setValue(this.plugin.settings.confirmBeforeFirstSync).onChange(async (value) => {
       this.plugin.settings.confirmBeforeFirstSync = value;
       await this.plugin.saveSettings();
     }));
-    new import_obsidian5.Setting(card).setName("\u989D\u5916\u6392\u9664\u89C4\u5219\uFF08\u6BCF\u884C\u4E00\u6761\uFF09").setDesc("\u652F\u6301\u7B80\u5355 glob\uFF0C\u5982 **/private\u3001*.tmp\u3001archive/\u3002\u63D2\u4EF6\u914D\u7F6E\u76EE\u5F55\u4E0E\u51B2\u7A81\u76EE\u5F55\u59CB\u7EC8\u6392\u9664\u3002").addTextArea((area) => area.setValue(this.plugin.settings.excludePatterns.join("\n")).onChange(async (value) => {
+    new import_obsidian4.Setting(card).setName("\u989D\u5916\u6392\u9664\u89C4\u5219\uFF08\u6BCF\u884C\u4E00\u6761\uFF09").setDesc("\u652F\u6301\u7B80\u5355 glob\uFF0C\u5982 **/private\u3001*.tmp\u3001archive/\u3002\u63D2\u4EF6\u914D\u7F6E\u76EE\u5F55\u4E0E\u51B2\u7A81\u76EE\u5F55\u59CB\u7EC8\u6392\u9664\u3002").addTextArea((area) => area.setValue(this.plugin.settings.excludePatterns.join("\n")).onChange(async (value) => {
       this.plugin.settings.excludePatterns = value.split("\n").map((line) => line.trim()).filter(Boolean);
       await this.plugin.saveSettings();
     }));
@@ -4846,21 +4850,21 @@ var DualCloudSyncSettingTab = class extends import_obsidian5.PluginSettingTab {
         text: `\u6700\u8FD1\u51B2\u7A81\u526F\u672C\uFF1A${state.pendingConflictNotice.length} \u4E2A\uFF08\u4F4D\u4E8E .dual-cloud-sync-conflicts/\uFF09`
       });
     }
-    new import_obsidian5.Setting(card).setName("\u7ACB\u5373\u540C\u6B65").addButton((button) => button.setButtonText("\u7ACB\u5373\u6267\u884C\u540C\u6B65").setCta().onClick(async () => {
+    new import_obsidian4.Setting(card).setName("\u7ACB\u5373\u540C\u6B65").addButton((button) => button.setButtonText("\u7ACB\u5373\u6267\u884C\u540C\u6B65").setCta().onClick(async () => {
       await this.plugin.syncNow(true);
       this.display();
     })).addButton((button) => button.setButtonText("\u67E5\u770B\u65E5\u5FD7").onClick(() => this.plugin.showLogModal()));
-    new import_obsidian5.Setting(card).setName("\u4E91\u7AEF\u6587\u4EF6\u6E05\u5355\uFF08\u6309\u9700\u4E0B\u8F7D\uFF09").setDesc("\u53EA\u5217\u51FA\u4E91\u7AEF\u771F\u5B9E\u6587\u4EF6\u540D\u4E0E\u5927\u5C0F\uFF0C\u52FE\u9009\u540E\u5355\u4E2A\u4E0B\u8F7D\u6B63\u6587\uFF1B\u4E0E\u300C\u4E0A\u4F20\u771F\u5B9E\u6587\u4EF6 \xB7 \u8FDC\u7AEF\u4EC5\u6E05\u5355\u300D\u6A21\u5F0F\u914D\u5408\u4F7F\u7528\u3002").addButton((button) => button.setButtonText("\u67E5\u770B\u6E05\u5355").onClick(() => {
+    new import_obsidian4.Setting(card).setName("\u4E91\u7AEF\u6587\u4EF6\u6E05\u5355\uFF08\u6309\u9700\u4E0B\u8F7D\uFF09").setDesc("\u53EA\u5217\u51FA\u4E91\u7AEF\u771F\u5B9E\u6587\u4EF6\u540D\u4E0E\u5927\u5C0F\uFF0C\u52FE\u9009\u540E\u5355\u4E2A\u4E0B\u8F7D\u6B63\u6587\uFF1B\u4E0E\u300C\u4E0A\u4F20\u771F\u5B9E\u6587\u4EF6 \xB7 \u8FDC\u7AEF\u4EC5\u6E05\u5355\u300D\u6A21\u5F0F\u914D\u5408\u4F7F\u7528\u3002").addButton((button) => button.setButtonText("\u67E5\u770B\u6E05\u5355").onClick(() => {
       void this.plugin.showRemoteListModal();
     }));
-    new import_obsidian5.Setting(card).setName("\u6E05\u7406\u65E7\u7248\u4E91\u7AEF\u5BF9\u8C61\u76EE\u5F55").setDesc("\u5982\u66FE\u4F7F\u7528\u65E7\u7248\u5185\u5BB9\u5BFB\u5740\u5E03\u5C40\uFF0C\u53EF\u5220\u9664\u4E91\u7AEF\u6839\u76EE\u5F55\u6B8B\u7559\u7684 objects/ \u4E0E events/ \u6587\u4EF6\u5939\uFF0C\u4E0D\u5F71\u54CD\u771F\u5B9E\u7B14\u8BB0\u6587\u4EF6\u3002").addButton((button) => button.setButtonText("\u6E05\u7406\u65E7\u7248\u76EE\u5F55").onClick(async () => {
+    new import_obsidian4.Setting(card).setName("\u6E05\u7406\u65E7\u7248\u4E91\u7AEF\u5BF9\u8C61\u76EE\u5F55").setDesc("\u5982\u66FE\u4F7F\u7528\u65E7\u7248\u5185\u5BB9\u5BFB\u5740\u5E03\u5C40\uFF0C\u53EF\u5220\u9664\u4E91\u7AEF\u6839\u76EE\u5F55\u6B8B\u7559\u7684 objects/ \u4E0E events/ \u6587\u4EF6\u5939\uFF0C\u4E0D\u5F71\u54CD\u771F\u5B9E\u7B14\u8BB0\u6587\u4EF6\u3002").addButton((button) => button.setButtonText("\u6E05\u7406\u65E7\u7248\u76EE\u5F55").onClick(async () => {
       if (!window.confirm("\u786E\u5B9A\u5220\u9664\u5F53\u524D\u4E91\u76D8\u540C\u6B65\u6839\u76EE\u5F55\u4E0B\u65E7\u7248\u7684 objects/ \u4E0E events/ \u6587\u4EF6\u5939\uFF1F\u771F\u5B9E\u7B14\u8BB0\u6587\u4EF6\u4E0D\u53D7\u5F71\u54CD\u3002")) return;
       try {
         await this.plugin.cleanupLegacyCloudLayout();
-        new import_obsidian5.Notice("\u5DF2\u6E05\u7406\u65E7\u7248 objects/ \u4E0E events/ \u76EE\u5F55");
+        new import_obsidian4.Notice("\u5DF2\u6E05\u7406\u65E7\u7248 objects/ \u4E0E events/ \u76EE\u5F55");
         this.display();
       } catch (error) {
-        new import_obsidian5.Notice(`\u6E05\u7406\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`);
+        new import_obsidian4.Notice(`\u6E05\u7406\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`);
       }
     }));
   }
@@ -4872,7 +4876,7 @@ var DualCloudSyncSettingTab = class extends import_obsidian5.PluginSettingTab {
       text: "\u4E3B\u8BBE\u5907\u5BFC\u51FA\u52A0\u5BC6\u914D\u5BF9\u7801\uFF0C\u526F\u8BBE\u5907\u7C98\u8D34\u5E76\u8F93\u5165\u76F8\u540C\u4FDD\u62A4\u5BC6\u7801\u5373\u53EF\u590D\u7528 AppKey\u3001AppSecret\u3001OAuth Token / Cookie \u4E0E\u76EE\u5F55\u8BBE\u7F6E\uFF0C\u65E0\u9700\u5728\u6BCF\u53F0\u8BBE\u5907\u91CD\u590D\u7533\u8BF7\u5F00\u53D1\u8005\u5E94\u7528\u6216\u518D\u6B21\u6388\u6743\u3002\u914D\u5BF9\u7801\u7ECF AES-256-GCM + PBKDF2 \u52A0\u5BC6\uFF1B\u672C\u673A\u8BBE\u5907\u6807\u8BC6\u4E0E\u540C\u6B65\u57FA\u7EBF\u4E0D\u4F1A\u88AB\u8986\u76D6\u3002"
     });
     let exportPassword = "";
-    new import_obsidian5.Setting(card).setName("\u5BFC\u51FA\u914D\u5BF9\u7801").setDesc("\u8BBE\u7F6E\u81F3\u5C11 6 \u4F4D\u7684\u4FDD\u62A4\u5BC6\u7801\uFF0C\u518D\u901A\u8FC7\u5B89\u5168\u6E20\u9053\u628A\u914D\u5BF9\u7801\u4F20\u7ED9\u53E6\u4E00\u53F0\u8BBE\u5907\u3002").addText((text) => {
+    new import_obsidian4.Setting(card).setName("\u5BFC\u51FA\u914D\u5BF9\u7801").setDesc("\u8BBE\u7F6E\u81F3\u5C11 6 \u4F4D\u7684\u4FDD\u62A4\u5BC6\u7801\uFF0C\u518D\u901A\u8FC7\u5B89\u5168\u6E20\u9053\u628A\u914D\u5BF9\u7801\u4F20\u7ED9\u53E6\u4E00\u53F0\u8BBE\u5907\u3002").addText((text) => {
       text.inputEl.type = "password";
       text.setPlaceholder("\u914D\u5BF9\u4FDD\u62A4\u5BC6\u7801\uFF08\u81F3\u5C11 6 \u4F4D\uFF09").onChange((value) => {
         exportPassword = value.trim();
@@ -4882,15 +4886,15 @@ var DualCloudSyncSettingTab = class extends import_obsidian5.PluginSettingTab {
         const code = await this.plugin.exportConfigPairingCode(exportPassword);
         new PairingCodeModal(this.app, code).open();
       } catch (error) {
-        new import_obsidian5.Notice(`\u5BFC\u51FA\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`);
+        new import_obsidian4.Notice(`\u5BFC\u51FA\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`);
       }
     }));
     let importCode = "";
-    new import_obsidian5.Setting(card).setName("\u7C98\u8D34\u914D\u5BF9\u7801").addTextArea((area) => area.setPlaceholder("DCSYNC:v1:...").onChange((value) => {
+    new import_obsidian4.Setting(card).setName("\u7C98\u8D34\u914D\u5BF9\u7801").addTextArea((area) => area.setPlaceholder("DCSYNC:v1:...").onChange((value) => {
       importCode = value.trim();
     }));
     let importPassword = "";
-    new import_obsidian5.Setting(card).setName("\u5BFC\u5165\u5E76\u5E94\u7528").setDesc("\u5BFC\u5165\u540E\u672C\u673A\u8BBE\u5907\u6807\u8BC6\u4E0E\u540C\u6B65\u57FA\u7EBF\u4FDD\u6301\u4E0D\u53D8\uFF1B\u5EFA\u8BAE\u5148\u624B\u52A8\u6267\u884C\u4E00\u6B21\u540C\u6B65\u786E\u8BA4\u3002").addText((text) => {
+    new import_obsidian4.Setting(card).setName("\u5BFC\u5165\u5E76\u5E94\u7528").setDesc("\u5BFC\u5165\u540E\u672C\u673A\u8BBE\u5907\u6807\u8BC6\u4E0E\u540C\u6B65\u57FA\u7EBF\u4FDD\u6301\u4E0D\u53D8\uFF1B\u5EFA\u8BAE\u5148\u624B\u52A8\u6267\u884C\u4E00\u6B21\u540C\u6B65\u786E\u8BA4\u3002").addText((text) => {
       text.inputEl.type = "password";
       text.setPlaceholder("\u5BFC\u51FA\u65F6\u8BBE\u7F6E\u7684\u4FDD\u62A4\u5BC6\u7801").onChange((value) => {
         importPassword = value.trim();
@@ -4898,15 +4902,15 @@ var DualCloudSyncSettingTab = class extends import_obsidian5.PluginSettingTab {
     }).addButton((button) => button.setButtonText("\u5BFC\u5165\u914D\u7F6E").setCta().onClick(async () => {
       try {
         const config = await this.plugin.importConfigPairingCode(importCode, importPassword);
-        new import_obsidian5.Notice(`\u914D\u7F6E\u5BFC\u5165\u6210\u529F\uFF1A${config.provider === "baidu" ? "\u767E\u5EA6\u7F51\u76D8" : "\u5938\u514B\u7F51\u76D8"}\uFF0C\u8BF7\u624B\u52A8\u6267\u884C\u4E00\u6B21\u540C\u6B65\u786E\u8BA4`);
+        new import_obsidian4.Notice(`\u914D\u7F6E\u5BFC\u5165\u6210\u529F\uFF1A${config.provider === "baidu" ? "\u767E\u5EA6\u7F51\u76D8" : "\u5938\u514B\u7F51\u76D8"}\uFF0C\u8BF7\u624B\u52A8\u6267\u884C\u4E00\u6B21\u540C\u6B65\u786E\u8BA4`);
         this.display();
       } catch (error) {
-        new import_obsidian5.Notice(`\u5BFC\u5165\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`);
+        new import_obsidian4.Notice(`\u5BFC\u5165\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`);
       }
     }));
   }
 };
-var PairingCodeModal = class extends import_obsidian5.Modal {
+var PairingCodeModal = class extends import_obsidian4.Modal {
   constructor(app, code) {
     super(app);
     this.code = code;
@@ -4927,10 +4931,10 @@ var PairingCodeModal = class extends import_obsidian5.Modal {
     row.createEl("button", { text: "\u590D\u5236\u914D\u5BF9\u7801" }).onclick = async () => {
       try {
         await navigator.clipboard.writeText(this.code);
-        new import_obsidian5.Notice("\u914D\u5BF9\u7801\u5DF2\u590D\u5236\u5230\u526A\u8D34\u677F");
+        new import_obsidian4.Notice("\u914D\u5BF9\u7801\u5DF2\u590D\u5236\u5230\u526A\u8D34\u677F");
       } catch {
         box.select();
-        new import_obsidian5.Notice("\u65E0\u6CD5\u8BBF\u95EE\u526A\u8D34\u677F\uFF0C\u8BF7\u624B\u52A8\u5168\u9009\u590D\u5236");
+        new import_obsidian4.Notice("\u65E0\u6CD5\u8BBF\u95EE\u526A\u8D34\u677F\uFF0C\u8BF7\u624B\u52A8\u5168\u9009\u590D\u5236");
       }
     };
     row.createEl("button", { text: "\u5173\u95ED" }).onclick = () => this.close();
@@ -4939,7 +4943,7 @@ var PairingCodeModal = class extends import_obsidian5.Modal {
     this.contentEl.empty();
   }
 };
-var BaiduAuthModal = class extends import_obsidian5.Modal {
+var BaiduAuthModal = class extends import_obsidian4.Modal {
   constructor(app, plugin, onSuccess) {
     super(app);
     this.plugin = plugin;
@@ -4998,7 +5002,7 @@ var BaiduAuthModal = class extends import_obsidian5.Modal {
         return;
       }
       await navigator.clipboard.writeText(url);
-      new import_obsidian5.Notice("\u767E\u5EA6\u6388\u6743\u94FE\u63A5\u5DF2\u590D\u5236\uFF0C\u8BF7\u7C98\u8D34\u5230\u6D4F\u89C8\u5668\u6253\u5F00");
+      new import_obsidian4.Notice("\u767E\u5EA6\u6388\u6743\u94FE\u63A5\u5DF2\u590D\u5236\uFF0C\u8BF7\u7C98\u8D34\u5230\u6D4F\u89C8\u5668\u6253\u5F00");
     };
     this.statusEl = contentEl.createDiv("dual-cloud-sync-hint");
     this.urlBox = contentEl.createEl("textarea", { cls: "dual-cloud-sync-pairing-code" });
@@ -5041,13 +5045,13 @@ var BaiduAuthModal = class extends import_obsidian5.Modal {
     const method = await openExternalUrl(BAIDU_CONSOLE_URL);
     const text = method !== "none" ? "\u5DF2\u6253\u5F00\u767E\u5EA6\u7F51\u76D8\u5F00\u653E\u5E73\u53F0\uFF1B\u5B8C\u6210\u5B9E\u540D\u8BA4\u8BC1\u5E76\u521B\u5EFA\u5E94\u7528\u540E\uFF0C\u5C06 AppKey / AppSecret \u586B\u5165\u4E0A\u65B9\u3002" : `\u65E0\u6CD5\u81EA\u52A8\u6253\u5F00\u6D4F\u89C8\u5668\uFF0C\u8BF7\u624B\u52A8\u8BBF\u95EE ${BAIDU_CONSOLE_URL} \u521B\u5EFA\u5E94\u7528\u3002`;
     this.statusEl?.setText(text);
-    new import_obsidian5.Notice(method !== "none" ? "\u5DF2\u6253\u5F00\u767E\u5EA6\u7F51\u76D8\u5F00\u653E\u5E73\u53F0" : text, 8e3);
+    new import_obsidian4.Notice(method !== "none" ? "\u5DF2\u6253\u5F00\u767E\u5EA6\u7F51\u76D8\u5F00\u653E\u5E73\u53F0" : text, 8e3);
   }
   async openAuthPage() {
     const appKey = this.appKeyInput?.value.trim() ?? "";
     const secret = this.secretInput?.value.trim() ?? "";
     if (!appKey) {
-      new import_obsidian5.Notice("\u5C1A\u672A\u586B\u5199 AppKey\uFF1A\u5DF2\u6253\u5F00\u767E\u5EA6\u7F51\u76D8\u5F00\u653E\u5E73\u53F0\uFF0C\u521B\u5EFA\u5E94\u7528\u540E\u586B\u5165 AppKey \u518D\u70B9\u300C\u6253\u5F00\u767E\u5EA6\u6388\u6743\u7F51\u9875\u300D", 8e3);
+      new import_obsidian4.Notice("\u5C1A\u672A\u586B\u5199 AppKey\uFF1A\u5DF2\u6253\u5F00\u767E\u5EA6\u7F51\u76D8\u5F00\u653E\u5E73\u53F0\uFF0C\u521B\u5EFA\u5E94\u7528\u540E\u586B\u5165 AppKey \u518D\u70B9\u300C\u6253\u5F00\u767E\u5EA6\u6388\u6743\u7F51\u9875\u300D", 8e3);
       this.showError("\u7F3A\u5C11 AppKey\uFF1A\u767E\u5EA6\u5B98\u65B9\u6388\u6743\u5730\u5740\u5FC5\u987B\u5E26 client_id\u3002\u8BF7\u5148\u521B\u5EFA\u5E94\u7528\u5E76\u628A AppKey \u586B\u5230\u4E0A\u65B9\uFF1B\u4E5F\u53EF\u4EE5\u76F4\u63A5\u70B9\u300C\u524D\u5F80\u5F00\u653E\u5E73\u53F0\u300D\u3002");
       this.appKeyInput?.focus();
       void this.openConsole();
@@ -5064,7 +5068,7 @@ var BaiduAuthModal = class extends import_obsidian5.Modal {
     const method = await openPromise;
     const text = method !== "none" ? "\u5DF2\u8BF7\u6C42\u6253\u5F00\u7CFB\u7EDF\u6D4F\u89C8\u5668\u4E2D\u7684\u767E\u5EA6\u6388\u6743\u9875\uFF1B\u767B\u5F55\u540C\u610F\u540E\u590D\u5236\u9875\u9762\u7ED9\u51FA\u7684 Code \u7C98\u8D34\u5230\u4E0B\u65B9\u3002\u82E5\u6CA1\u6709\u5F39\u51FA\uFF0C\u8BF7\u70B9\u300C\u590D\u5236\u94FE\u63A5\u300D\u3002" : "\u65E0\u6CD5\u81EA\u52A8\u6253\u5F00\u6D4F\u89C8\u5668\uFF0C\u8BF7\u70B9\u300C\u590D\u5236\u94FE\u63A5\u300D\u7C98\u8D34\u5230\u6D4F\u89C8\u5668\u6253\u5F00\u3002";
     this.statusEl?.setText(text);
-    new import_obsidian5.Notice(method !== "none" ? "\u5DF2\u6253\u5F00\u767E\u5EA6\u6388\u6743\u7F51\u9875\uFF0C\u8BF7\u767B\u5F55\u5E76\u540C\u610F\u6388\u6743" : "\u65E0\u6CD5\u81EA\u52A8\u6253\u5F00\u6D4F\u89C8\u5668\uFF0C\u8BF7\u70B9\u300C\u590D\u5236\u94FE\u63A5\u300D", 8e3);
+    new import_obsidian4.Notice(method !== "none" ? "\u5DF2\u6253\u5F00\u767E\u5EA6\u6388\u6743\u7F51\u9875\uFF0C\u8BF7\u767B\u5F55\u5E76\u540C\u610F\u6388\u6743" : "\u65E0\u6CD5\u81EA\u52A8\u6253\u5F00\u6D4F\u89C8\u5668\uFF0C\u8BF7\u70B9\u300C\u590D\u5236\u94FE\u63A5\u300D", 8e3);
   }
   showError(message) {
     if (!this.errorEl) return;
@@ -5087,7 +5091,7 @@ var BaiduAuthModal = class extends import_obsidian5.Modal {
       const secret = this.secretInput?.value.trim() ?? "";
       if (secret) await this.plugin.credentials.setBaiduSecret(secret);
       await this.plugin.connectBaidu(code);
-      new import_obsidian5.Notice("\u767E\u5EA6\u7F51\u76D8\u6388\u6743\u6210\u529F");
+      new import_obsidian4.Notice("\u767E\u5EA6\u7F51\u76D8\u6388\u6743\u6210\u529F");
       this.close();
       this.onSuccess();
     } catch (error) {
@@ -5593,7 +5597,7 @@ async function runSync(options) {
 }
 
 // src/sync-modals.ts
-var import_obsidian6 = require("obsidian");
+var import_obsidian5 = require("obsidian");
 function div(parent, cls, text) {
   return parent.createDiv({ cls, ...text !== void 0 ? { text } : {} });
 }
@@ -5601,7 +5605,7 @@ function setupModal(modal) {
   modal.modalEl.addClass("dcs-sync-modal-shell");
   modal.contentEl.addClass("dcs-sync-modal");
 }
-var DcsModal = class extends import_obsidian6.Modal {
+var DcsModal = class extends import_obsidian5.Modal {
   constructor() {
     super(...arguments);
     this.shown = false;
@@ -6162,7 +6166,7 @@ var CredentialsStore = class {
     this.safeDelete(SECRET_KEYS.quarkCookie);
   }
 };
-var DualCloudSyncPlugin = class extends import_obsidian7.Plugin {
+var DualCloudSyncPlugin = class extends import_obsidian6.Plugin {
   constructor() {
     super(...arguments);
     this.http = new ObsidianHttpRequester();
@@ -6174,6 +6178,7 @@ var DualCloudSyncPlugin = class extends import_obsidian7.Plugin {
     this.qrLogin = null;
     this.activeSyncSession = null;
     this.ribbonIcon = null;
+    this.syncStatusBar = null;
     this.remoteListCache = null;
     this.loadingRemoteList = false;
   }
@@ -6190,6 +6195,11 @@ var DualCloudSyncPlugin = class extends import_obsidian7.Plugin {
     };
     const openCloudRibbon = () => this.openCloudRibbon();
     this.ribbonIcon = this.addRibbonIcon("cloud", "Dual Cloud Sync\uFF1A\u9009\u62E9\u540C\u6B65\u6216\u67E5\u770B\u8FDC\u7AEF\u6E05\u5355", openCloudRibbon);
+    this.syncStatusBar = this.addStatusBarItem();
+    this.syncStatusBar.addClass("dcs-status-sync");
+    this.syncStatusBar.setText("\u2601 \u53CC\u4E91\u540C\u6B65");
+    this.syncStatusBar.setAttribute("title", "\u70B9\u51FB\u67E5\u770B\u540C\u6B65\u8FDB\u5EA6");
+    this.syncStatusBar.addEventListener("click", openCloudRibbon);
     this.addCommand({
       id: "cloud-actions",
       name: "\u9009\u62E9\u540C\u6B65\u6216\u67E5\u770B\u8FDC\u7AEF\u6E05\u5355",
@@ -6216,7 +6226,7 @@ var DualCloudSyncPlugin = class extends import_obsidian7.Plugin {
       id: "test-connection",
       name: "\u6D4B\u8BD5\u4E91\u76D8\u8FDE\u63A5",
       callback: () => {
-        void this.testConnection().then((info) => new import_obsidian7.Notice(`\u8FDE\u63A5\u6210\u529F\uFF1A${info.displayName ?? info.accountId ?? "\u4E91\u76D8\u8D26\u53F7"}`)).catch((error) => new import_obsidian7.Notice(`\u8FDE\u63A5\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`));
+        void this.testConnection().then((info) => new import_obsidian6.Notice(`\u8FDE\u63A5\u6210\u529F\uFF1A${info.displayName ?? info.accountId ?? "\u4E91\u76D8\u8D26\u53F7"}`)).catch((error) => new import_obsidian6.Notice(`\u8FDE\u63A5\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`));
       }
     });
     this.registerVaultEvents();
@@ -6230,6 +6240,8 @@ var DualCloudSyncPlugin = class extends import_obsidian7.Plugin {
   }
   onunload() {
     this.clearTimers();
+    this.syncStatusBar?.remove();
+    this.syncStatusBar = null;
   }
   clearTimers() {
     if (this.intervalTimer !== null) window.clearInterval(this.intervalTimer);
@@ -6371,23 +6383,23 @@ var DualCloudSyncPlugin = class extends import_obsidian7.Plugin {
     if (!this.qrLogin) throw new Error("\u8BF7\u5148\u751F\u6210\u5938\u514B\u767B\u5F55\u4E8C\u7EF4\u7801");
     const cookie = await this.qrLogin.exchangeTicket(serviceTicket);
     await this.credentials.setQuarkCookie(cookie);
-    new import_obsidian7.Notice("\u5938\u514B\u626B\u7801\u767B\u5F55\u6210\u529F");
+    new import_obsidian6.Notice("\u5938\u514B\u626B\u7801\u767B\u5F55\u6210\u529F");
   }
   async pollQuarkQrOnce(session) {
     const result = await this.pollQuarkQrStatus(session);
     if (result.state === "approved") {
       await this.approveQuarkQrTicket(result.serviceTicket);
     } else if (result.state === "expired") {
-      new import_obsidian7.Notice("\u5938\u514B\u4E8C\u7EF4\u7801\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u91CD\u65B0\u751F\u6210");
+      new import_obsidian6.Notice("\u5938\u514B\u4E8C\u7EF4\u7801\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u91CD\u65B0\u751F\u6210");
     } else if (result.state === "cancelled") {
-      new import_obsidian7.Notice("\u5938\u514B\u626B\u7801\u5DF2\u53D6\u6D88");
+      new import_obsidian6.Notice("\u5938\u514B\u626B\u7801\u5DF2\u53D6\u6D88");
     }
   }
   async confirmQuarkQrLogin() {
     if (!this.qrLogin || !this.qrSession) throw new Error("\u8BF7\u5148\u751F\u6210\u5938\u514B\u767B\u5F55\u4E8C\u7EF4\u7801");
     const result = await this.qrLogin.poll(this.qrSession);
     if (result.state !== "approved") {
-      new import_obsidian7.Notice(result.state === "pending" ? "\u5C1A\u672A\u5728\u5938\u514B App \u4E2D\u786E\u8BA4\u626B\u7801" : "\u4E8C\u7EF4\u7801\u5DF2\u5931\u6548\uFF0C\u8BF7\u91CD\u65B0\u751F\u6210");
+      new import_obsidian6.Notice(result.state === "pending" ? "\u5C1A\u672A\u5728\u5938\u514B App \u4E2D\u786E\u8BA4\u626B\u7801" : "\u4E8C\u7EF4\u7801\u5DF2\u5931\u6548\uFF0C\u8BF7\u91CD\u65B0\u751F\u6210");
       return void 0;
     }
     const sessionCookie = await this.qrLogin.exchangeTicket(result.serviceTicket);
@@ -6499,12 +6511,14 @@ var DualCloudSyncPlugin = class extends import_obsidian7.Plugin {
     const message = `\u540C\u6B65\u5B8C\u6210\uFF08${getSyncModeDefinition(mode).label}\uFF09\uFF1A\u4E0A\u4F20 ${summary.uploaded}\uFF0C\u4E0B\u8F7D ${summary.downloaded}\uFF0C\u5220\u9664 ${summary.deleted}\uFF0C\u51B2\u7A81\u526F\u672C ${summary.conflicts.length}\uFF0C\u8DF3\u8FC7 ${summary.skipped.length}\uFF0C\u9519\u8BEF ${summary.errors.length}\uFF08${summary.durationMs} ms\uFF09`;
     this.appendLog(providerId, summary.errors.length > 0 ? "error" : "info", message);
     for (const error of summary.errors) this.appendLog(providerId, "error", error);
-    if (manual) new import_obsidian7.Notice(summary.errors.length > 0 ? `\u540C\u6B65\u5B58\u5728\u9519\u8BEF\uFF1A${summary.errors[0]}` : message);
+    if (manual) new import_obsidian6.Notice(summary.errors.length > 0 ? `\u540C\u6B65\u5B58\u5728\u9519\u8BEF\uFF1A${summary.errors[0]}` : message);
   }
   /** Manual sync uses the four-step confirmation flow; automatic sync stays silent. */
   async runManualSync(providerId) {
     const remoteDirLabel = providerId === "baidu" ? `${this.settings.baidu.remoteBasePath || "/"}` : `${this.settings.quark.remoteDirName || "Obsidian Dual Sync"}/`;
-    const progressNotice = new SyncProgressNotice(() => this.openCloudRibbon());
+    const progressNotice = new SyncProgressNotice(() => this.openCloudRibbon(), {
+      statusBarEl: this.syncStatusBar
+    });
     progressNotice.show("\u7B49\u5F85\u786E\u8BA4\u540C\u6B65\u2026");
     try {
       await runInteractiveSync({
@@ -6569,12 +6583,12 @@ var DualCloudSyncPlugin = class extends import_obsidian7.Plugin {
         onError: async (error) => {
           const text = error instanceof Error ? error.message : String(error);
           this.appendLog(providerId, "error", `\u540C\u6B65\u5931\u8D25\uFF1A${text}`);
-          new import_obsidian7.Notice(`\u540C\u6B65\u5931\u8D25\uFF1A${text}`);
+          new import_obsidian6.Notice(`\u540C\u6B65\u5931\u8D25\uFF1A${text}`);
           await this.saveSettings();
         },
         onCancelled: async () => {
           this.appendLog(providerId, "warn", "\u540C\u6B65\u5DF2\u7531\u7528\u6237\u505C\u6B62\uFF0C\u672C\u6B21\u672A\u63D0\u4EA4\u540C\u6B65\u57FA\u7EBF");
-          new import_obsidian7.Notice("\u5DF2\u505C\u6B62\u540C\u6B65\uFF0C\u672A\u63D0\u4EA4\u672C\u6B21\u540C\u6B65\u57FA\u7EBF");
+          new import_obsidian6.Notice("\u5DF2\u505C\u6B62\u540C\u6B65\uFF0C\u672A\u63D0\u4EA4\u672C\u6B21\u540C\u6B65\u57FA\u7EBF");
           await this.saveSettings();
         }
       }, (session) => {
@@ -6643,7 +6657,7 @@ var DualCloudSyncPlugin = class extends import_obsidian7.Plugin {
         if (provider !== this.settings.provider) {
           this.settings.provider = provider;
           await this.saveSettings();
-          new import_obsidian7.Notice(`\u5DF2\u5207\u6362\u540C\u6B65\u540E\u7AEF\uFF1A${provider === "baidu" ? "\u767E\u5EA6\u7F51\u76D8" : "\u5938\u514B\u7F51\u76D8"}\uFF1B\u4E24\u5957\u4E91\u7AEF\u72B6\u6001\u4E0E\u540C\u6B65\u57FA\u7EBF\u5F7C\u6B64\u9694\u79BB`);
+          new import_obsidian6.Notice(`\u5DF2\u5207\u6362\u540C\u6B65\u540E\u7AEF\uFF1A${provider === "baidu" ? "\u767E\u5EA6\u7F51\u76D8" : "\u5938\u514B\u7F51\u76D8"}\uFF1B\u4E24\u5957\u4E91\u7AEF\u72B6\u6001\u4E0E\u540C\u6B65\u57FA\u7EBF\u5F7C\u6B64\u9694\u79BB`);
         }
         this.openCloudActionModal();
       },
@@ -6692,7 +6706,7 @@ var DualCloudSyncPlugin = class extends import_obsidian7.Plugin {
         progressSink?.(files, directories);
       });
     } catch (error) {
-      new import_obsidian7.Notice(`\u8BFB\u53D6\u4E91\u7AEF\u6E05\u5355\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`);
+      new import_obsidian6.Notice(`\u8BFB\u53D6\u4E91\u7AEF\u6E05\u5355\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`);
       return;
     }
     let modal;
@@ -6723,7 +6737,7 @@ var DualCloudSyncPlugin = class extends import_obsidian7.Plugin {
       } catch (error) {
         const text = error instanceof Error ? error.message : String(error);
         view.setLoadError(text);
-        new import_obsidian7.Notice(`\u8BFB\u53D6\u4E91\u7AEF\u6E05\u5355\u5931\u8D25\uFF1A${text}`);
+        new import_obsidian6.Notice(`\u8BFB\u53D6\u4E91\u7AEF\u6E05\u5355\u5931\u8D25\uFF1A${text}`);
       } finally {
         this.loadingRemoteList = false;
         progressSink = void 0;
@@ -6816,7 +6830,7 @@ var DualCloudSyncPlugin = class extends import_obsidian7.Plugin {
     );
   }
 };
-var QuarkQrLoginModal = class extends import_obsidian7.Modal {
+var QuarkQrLoginModal = class extends import_obsidian6.Modal {
   constructor(app, plugin, session, onSuccess) {
     super(app);
     this.plugin = plugin;
@@ -6845,11 +6859,11 @@ var QuarkQrLoginModal = class extends import_obsidian7.Modal {
     const actions = wrap.createDiv("dcs-qr-actions");
     actions.createEl("button", { text: "\u590D\u5236\u94FE\u63A5" }).onclick = async () => {
       await navigator.clipboard.writeText(this.session.qrUrl);
-      new import_obsidian7.Notice("\u5938\u514B\u767B\u5F55\u94FE\u63A5\u5DF2\u590D\u5236");
+      new import_obsidian6.Notice("\u5938\u514B\u767B\u5F55\u94FE\u63A5\u5DF2\u590D\u5236");
     };
     actions.createEl("button", { text: "\u5728\u6D4F\u89C8\u5668\u6253\u5F00" }).onclick = async () => {
       const method = await openExternalUrl(this.session.qrUrl);
-      if (method === "none") new import_obsidian7.Notice("\u65E0\u6CD5\u81EA\u52A8\u6253\u5F00\u6D4F\u89C8\u5668\uFF0C\u8BF7\u590D\u5236\u94FE\u63A5\u624B\u52A8\u6253\u5F00");
+      if (method === "none") new import_obsidian6.Notice("\u65E0\u6CD5\u81EA\u52A8\u6253\u5F00\u6D4F\u89C8\u5668\uFF0C\u8BF7\u590D\u5236\u94FE\u63A5\u624B\u52A8\u6253\u5F00");
     };
     actions.createEl("button", { text: "\u5237\u65B0\u4E8C\u7EF4\u7801" }).onclick = () => {
       this.closed = true;
@@ -6913,7 +6927,7 @@ var QuarkQrLoginModal = class extends import_obsidian7.Modal {
     this.contentEl.empty();
   }
 };
-var SyncLogModal = class extends import_obsidian7.Modal {
+var SyncLogModal = class extends import_obsidian6.Modal {
   constructor(app, entries) {
     super(app);
     this.entries = entries;

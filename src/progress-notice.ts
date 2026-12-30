@@ -1,51 +1,67 @@
-import { Notice } from 'obsidian';
 import {
   clampPercent,
   formatProgressLabel,
+  formatStatusBarLabel,
   progressFromApply,
   progressFromScan,
   type ProgressSnapshot,
 } from './progress-notice-core.ts';
 import type { ApplyProgress, ScanProgress } from './sync-engine.ts';
 
+export interface SyncProgressNoticeOptions {
+  /** Nutstore-style status bar item in the bottom-right corner. */
+  statusBarEl?: HTMLElement | null;
+}
+
 /**
- * Nutstore-style bottom-right progress toast: shows a live percentage and opens
- * the ongoing sync window when clicked.
+ * Nutstore-style bottom-right progress indicator: a bottom-right status bar
+ * percentage plus a clickable floating toast that opens the ongoing sync window.
+ * Uses its own fixed overlay instead of Obsidian's Notice, whose container is
+ * anchored to the top-right corner.
  */
 export class SyncProgressNotice {
-  private notice: Notice | null = null;
+  private root: HTMLElement | null = null;
+  private textEl: HTMLElement | null = null;
+  private fillEl: HTMLElement | null = null;
+  private readonly statusBarEl: HTMLElement | null;
+  private readonly statusBarDefault: string;
 
-  constructor(private readonly onClick: () => void) {}
+  constructor(
+    private readonly onClick: () => void,
+    options: SyncProgressNoticeOptions = {},
+  ) {
+    this.statusBarEl = options.statusBarEl ?? null;
+    this.statusBarDefault = this.statusBarEl?.getText() ?? '';
+  }
 
   show(label = '准备同步…'): void {
-    if (this.notice) return;
-    const notice = new Notice('', 0);
-    notice.containerEl.addClass('dcs-progress-notice');
-    const target = notice.messageEl;
-    target.addClass('dcs-progress-notice-body');
-    target.setAttribute('role', 'button');
-    target.setAttribute('tabindex', '0');
-    target.setAttribute('title', '点击查看同步进度');
-    // Keep Obsidian's dismiss handlers off this interactive toast while preserving the close button.
-    target.addEventListener('pointerdown', (event) => event.stopPropagation());
-    target.addEventListener('click', (event) => {
+    if (this.root) return;
+    const root = document.body.createDiv('dcs-progress-toast');
+    root.setAttribute('role', 'button');
+    root.setAttribute('tabindex', '0');
+    root.setAttribute('title', '点击查看同步进度');
+    root.addEventListener('click', (event) => {
       event.preventDefault();
       event.stopPropagation();
       this.onClick();
     });
-    target.addEventListener('keydown', (event) => {
+    root.addEventListener('keydown', (event) => {
       if (event.key === 'Enter' || event.key === ' ') {
         event.preventDefault();
         this.onClick();
       }
     });
-    this.notice = notice;
+    this.root = root;
+    this.textEl = root.createDiv('dcs-progress-toast-text');
+    const track = root.createDiv('dcs-progress-toast-track');
+    this.fillEl = track.createDiv('dcs-progress-toast-fill');
     this.render(label, 0);
   }
 
   update(snapshot: ProgressSnapshot): void {
-    if (!this.notice) this.show();
+    if (!this.root) this.show();
     this.render(formatProgressLabel(snapshot), snapshot.percent);
+    this.statusBarEl?.setText(formatStatusBarLabel(snapshot));
   }
 
   updateScan(progress: ScanProgress): void {
@@ -57,17 +73,15 @@ export class SyncProgressNotice {
   }
 
   hide(): void {
-    this.notice?.hide();
-    this.notice = null;
+    this.root?.remove();
+    this.root = null;
+    this.textEl = null;
+    this.fillEl = null;
+    this.statusBarEl?.setText(this.statusBarDefault);
   }
 
   private render(label: string, percent: number): void {
-    if (!this.notice) return;
-    const el = this.notice.messageEl;
-    el.empty();
-    el.createSpan({ cls: 'dcs-progress-notice-text', text: label });
-    const track = el.createDiv('dcs-progress-notice-track');
-    const fill = track.createDiv('dcs-progress-notice-fill');
-    fill.setCssStyles({ width: `${clampPercent(percent)}%` });
+    this.textEl?.setText(label);
+    this.fillEl?.setCssStyles({ width: `${clampPercent(percent)}%` });
   }
 }

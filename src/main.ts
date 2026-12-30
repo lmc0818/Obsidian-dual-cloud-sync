@@ -191,6 +191,7 @@ export default class DualCloudSyncPlugin extends Plugin {
   private qrLogin: QuarkQrLogin | null = null;
   private activeSyncSession: InteractiveSyncSession | null = null;
   private ribbonIcon: HTMLElement | null = null;
+  private syncStatusBar: HTMLElement | null = null;
   private remoteListCache: RemoteListCache<RemoteListEntry[]> | null = null;
   private loadingRemoteList = false;
 
@@ -207,6 +208,13 @@ export default class DualCloudSyncPlugin extends Plugin {
     const openCloudRibbon = () => this.openCloudRibbon();
 
     this.ribbonIcon = this.addRibbonIcon('cloud', 'Dual Cloud Sync：选择同步或查看远端清单', openCloudRibbon);
+
+    // Nutstore-style bottom-right status bar progress; click to open the sync window.
+    this.syncStatusBar = this.addStatusBarItem();
+    this.syncStatusBar.addClass('dcs-status-sync');
+    this.syncStatusBar.setText('☁ 双云同步');
+    this.syncStatusBar.setAttribute('title', '点击查看同步进度');
+    this.syncStatusBar.addEventListener('click', openCloudRibbon);
 
     this.addCommand({
       id: 'cloud-actions',
@@ -249,6 +257,8 @@ export default class DualCloudSyncPlugin extends Plugin {
 
   onunload(): void {
     this.clearTimers();
+    this.syncStatusBar?.remove();
+    this.syncStatusBar = null;
   }
 
   private clearTimers(): void {
@@ -567,7 +577,9 @@ export default class DualCloudSyncPlugin extends Plugin {
       ? `${this.settings.baidu.remoteBasePath || '/'}`
       : `${this.settings.quark.remoteDirName || 'Obsidian Dual Sync'}/`;
 
-    const progressNotice = new SyncProgressNotice(() => this.openCloudRibbon());
+    const progressNotice = new SyncProgressNotice(() => this.openCloudRibbon(), {
+      statusBarEl: this.syncStatusBar,
+    });
     progressNotice.show('等待确认同步…');
     try {
       await runInteractiveSync({

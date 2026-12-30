@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
   clampPercent,
   formatProgressLabel,
+  formatStatusBarLabel,
   percentOf,
   progressFromApply,
   progressFromScan,
@@ -41,4 +43,18 @@ test('apply progress renders a clickable percentage label', () => {
   const label = formatProgressLabel(snapshot);
   assert.ok(label.startsWith('同步中 50% · notes/daily.md'));
   assert.ok(label.includes('点击查看同步进度'));
+  assert.equal(formatStatusBarLabel(snapshot), '☁ 同步中 50%');
+});
+
+test('progress indicator is anchored bottom-right, not inside Obsidian top-right Notice container', () => {
+  const css = readFileSync(new URL('../styles.css', import.meta.url), 'utf8');
+  const source = readFileSync(new URL('../src/progress-notice.ts', import.meta.url), 'utf8');
+  const rule = /\.dcs-progress-toast\s*\{([\s\S]*?)\}/.exec(css)?.[1];
+  assert.ok(rule, 'bottom-right progress toast CSS rule is missing');
+  assert.match(rule, /position:\s*fixed/);
+  assert.match(rule, /bottom:\s*calc\(/);
+  assert.match(rule, /right:\s*\d+px/);
+  assert.match(css, /\.status-bar-item\.dcs-status-sync\s*\{/);
+  assert.doesNotMatch(source, /new Notice\(/);
+  assert.match(source, /document\.body\.createDiv\('dcs-progress-toast'\)/);
 });

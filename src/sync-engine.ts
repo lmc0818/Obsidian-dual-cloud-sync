@@ -3,13 +3,15 @@ import { md5Hex, sha256Hex } from './hash.ts';
 import {
   buildMirrorPlan,
   type MirrorLocalFile,
+  type MirrorOperation,
   type MirrorPlan,
   type SyncActionLabel,
   type SyncTaskItem,
 } from './mirror.ts';
 import { isSyncablePath, pathKey } from './paths.ts';
+import { computePendingPaths, computeResumeFingerprint, stripCachedBytes, type ResumeCheckpoint } from './resume.ts';
 import { DEFAULT_SYNC_MODE, type SyncMode } from './sync-modes.ts';
-import type { CloudProvider, MirrorSnapshot, ProviderSyncState, SyncSummary } from './types.ts';
+import type { CloudObject, CloudProvider, MirrorSnapshot, ProviderSyncState, SyncSummary } from './types.ts';
 
 export type { SyncActionLabel, SyncTaskItem } from './mirror.ts';
 
@@ -51,6 +53,15 @@ export interface ApplyProgress {
   message: string;
 }
 
+export type StoredSyncOperation = Omit<MirrorOperation, 'cachedBytes'>;
+
+export interface CheckpointProgress {
+  completed: number;
+  total: number;
+  /** Operations that still need to be applied if this pass is interrupted. */
+  remaining: StoredSyncOperation[];
+}
+
 export interface SyncHooks {
   onScan?: (progress: ScanProgress) => void;
   onPlan?: (tasks: SyncTaskItem[]) => void;
@@ -60,7 +71,7 @@ export interface SyncHooks {
    * persist settings here so a later failure, cancellation, or crash does not
    * re-apply files that already succeeded.
    */
-  onCheckpoint?: () => void | Promise<void>;
+  onCheckpoint?: (progress: CheckpointProgress) => void | Promise<void>;
   shouldCancel?: () => boolean;
 }
 
@@ -81,6 +92,12 @@ export interface PreparedSync {
   readonly now: number;
   /** Wall clock for production; injected logical clock for deterministic tests. */
   readonly clock: 'wall' | 'injected';
+  /** Configuration fingerprint used to validate a persisted resume checkpoint. */
+  readonly resumeFingerprint?: string;
+  readonly resumeCheckpoint?: ResumeCheckpoint;
+  /** Lightweight directory listings captured at plan time (no file contents). */
+  readonly scanEntries: Array<{ path: string; size: number; mtime?: number }>;
+  readonly scanRemote: CloudObject[];
 }
 
 function checkCancel(hooks: SyncHooks): void {
@@ -168,8 +185,22 @@ export async function prepareSync(options: EngineOptions & SyncHooks): Promise<P
     },
   });
   checkCancel(options);
+  const resumeFingerprint = await computeResumeFingerprint({
+    provider: provider.id,
+    mode: options.mode ?? DEFAULT_SYNC_MODE,
+    deviceId: options.deviceId,
+    configDir: io.configDir,
+    excludePatterns: options.excludePatterns,
+    maxFileBytes: options.maxFileBytes,
+  });
   options.onPlan?.(plan.tasks);
-  return { provider, state, io, plan, tasks: plan.tasks, startedAt, now, clock: options.now === undefined ? 'wall' : 'injected' };
+  return {
+    provider, state, io, plan, tasks: plan.tasks, startedAt, now,
+    clock: options.now === undefined ? 'wall' : 'injected',
+    resumeFingerprint,
+    scanEntries: entries,
+    scanRemote: remote,
+  };
 }
 
 /** Phase 2: apply real folder/file operations, then commit the local baseline. */
@@ -203,14 +234,30 @@ export async function executeSync(prepared: PreparedSync, hooks: SyncHooks = {})
     }
     touched.add(key);
   };
-  const checkpoint = async () => {
-    if (hooks.onCheckpoint) await hooks.onCheckpoint();
-  };
   let completed = 0;
   const total = plan.operations.length;
+  const checkpointStartedAt = prepared.resumeCheckpoint?.startedAt ?? prepared.startedAt;
+  const checkpointTotal = prepared.resumeCheckpoint?.total ?? total;
+  const checkpointBaseCompleted = prepared.resumeCheckpoint?.completed ?? 0;
   const report = (path: string, action: SyncActionLabel, message: string) => {
     completed += 1;
     hooks.onApply?.({ path, action, completed, total, message });
+  };
+  const checkpoint = async () => {
+    if (!prepared.resumeFingerprint) return;
+    const overallCompleted = checkpointBaseCompleted + completed;
+    const remaining = stripCachedBytes(plan.operations.slice(completed));
+    if (!state.resume) state.resume = { uploads: {} };
+    state.resume.checkpoint = {
+      fingerprint: prepared.resumeFingerprint,
+      pendingPaths: computePendingPaths(remaining, prepared.scanEntries, prepared.scanRemote),
+      operations: remaining,
+      completed: overallCompleted,
+      total: checkpointTotal,
+      startedAt: checkpointStartedAt,
+      updatedAt: Date.now(),
+    };
+    await hooks.onCheckpoint?.({ completed: overallCompleted, total: checkpointTotal, remaining });
   };
 
   for (const op of plan.operations) {
@@ -229,37 +276,41 @@ export async function executeSync(prepared: PreparedSync, hooks: SyncHooks = {})
       await provider.write(op.path, payload!, { overwrite: true });
       const hash = await sha256Hex(payload!);
       commit(key, snapshot(hash, payload!.byteLength));
-      await checkpoint();
       summary.uploaded += 1;
       report(op.path, op.action, op.message);
+      await checkpoint();
     } else if (op.kind === 'download') {
       const applied = await io.writeAtomic(op.path, payload!, op.expectedLocalHash);
       if (applied) {
         commit(key, snapshot(op.expectedRemoteHash ?? await sha256Hex(payload!), payload!.byteLength));
-        await checkpoint();
         summary.downloaded += 1;
+        report(op.path, op.action, op.message);
+        await checkpoint();
       } else {
         restoreBase();
         summary.skipped.push({ path: op.path, reason: '扫描后本地文件被修改，已保留本地版本待下轮处理' });
+        report(op.path, op.action, op.message);
       }
-      report(op.path, op.action, op.message);
     } else if (op.kind === 'delete-local') {
       const removed = await io.remove(op.path, op.expectedLocalHash);
       if (removed) {
         commit(key, undefined);
-        await checkpoint();
         summary.deleted += 1;
-      } else if (op.expectedLocalHash !== null) {
-        restoreBase();
-        summary.skipped.push({ path: op.path, reason: '扫描后本地文件被修改，已取消删除待下轮处理' });
+        report(op.path, op.action, op.message);
+        await checkpoint();
+      } else {
+        if (op.expectedLocalHash !== null) {
+          restoreBase();
+          summary.skipped.push({ path: op.path, reason: '扫描后本地文件被修改，已取消删除待下轮处理' });
+        }
+        report(op.path, op.action, op.message);
       }
-      report(op.path, op.action, op.message);
     } else if (op.kind === 'delete-remote') {
       await provider.delete(op.path);
       commit(key, undefined);
-      await checkpoint();
       summary.deleted += 1;
       report(op.path, op.action, op.message);
+      await checkpoint();
     } else if (op.kind === 'write-local-conflict') {
       const applied = await io.writeAtomic(op.targetPath!, payload!, null);
       if (!applied) throw new Error(`冲突副本写入失败：${op.targetPath}`);
@@ -275,6 +326,12 @@ export async function executeSync(prepared: PreparedSync, hooks: SyncHooks = {})
   // Baseline decisions for paths without operations (e.g. clearBase in list-only mode).
   for (const key of Object.keys(state.snapshots)) {
     if (!touched.has(key) && !(key in plan.nextSnapshots)) delete state.snapshots[key];
+  }
+  // The full pass completed: clear the resume queue but keep any in-flight
+  // upload sessions (they are cleared by the provider once each file commits).
+  if (state.resume?.checkpoint) {
+    delete state.resume.checkpoint;
+    await hooks.onCheckpoint?.({ completed: checkpointTotal, total: checkpointTotal, remaining: [] });
   }
   // Commit at sync completion (or the injected test clock) so mtime and remote
   // updatedAt from the just-finished pass are not mistaken for later edits.

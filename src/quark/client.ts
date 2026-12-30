@@ -4,10 +4,12 @@ import {
   md5Base64,
   md5Hex,
   sha1Hex,
+  sha256Hex,
   updateSha1State,
   type Sha1State,
 } from '../hash.ts';
 import { assertAllowedUrl, utf8ToBase64 } from '../provider.ts';
+import { isUsableUploadSession, type UploadSessionHooks } from '../upload-session.ts';
 import type {
   AccountInfo,
   CloudObject,
@@ -45,7 +47,7 @@ interface QuarkEntry {
   hash?: string;
 }
 
-export interface QuarkClientOptions {
+export interface QuarkClientOptions extends UploadSessionHooks {
   cookie: string;
   remoteDirName: string;
   onCookieRefreshed?: (cookie: string) => Promise<void>;
@@ -53,6 +55,8 @@ export interface QuarkClientOptions {
   onListProgress?: (files: number, directories: number) => void;
   /** Base delay for transient API retries (milliseconds). */
   retryDelayMs?: number;
+  /** Irreversible fingerprint of the Quark session cookie; guards upload sessions. */
+  credentialFingerprint?: string;
 }
 
 export class QuarkCloudProvider implements CloudProvider {
@@ -69,7 +73,7 @@ export class QuarkCloudProvider implements CloudProvider {
 
   constructor(
     private readonly http: HttpRequester,
-    options: QuarkClientOptions,
+    private readonly options: QuarkClientOptions,
   ) {
     this.cookie = options.cookie;
     this.dirName = options.remoteDirName.trim().replace(/^\/+|\/+$/g, '') || 'Obsidian Dual Sync';
@@ -252,7 +256,7 @@ export class QuarkCloudProvider implements CloudProvider {
       }
       await this.deleteByFid(existing.fid);
     }
-    await this.uploadNewFile(parentId, fileName, content);
+    await this.uploadNewFile(parentId, relativePath, fileName, content);
   }
 
   async delete(relativePath: string): Promise<void> {
@@ -282,59 +286,116 @@ export class QuarkCloudProvider implements CloudProvider {
     });
   }
 
-  private async uploadNewFile(parentId: string, name: string, content: Uint8Array): Promise<void> {
-    const now = Date.now();
-    const pre = asRecord(await this.api(`${DRIVE_API}/file/upload/pre`, 'POST', {}, {
-      ccp_hash_update: true,
-      parallel_upload: true,
-      pdir_fid: parentId,
-      dir_name: '',
-      size: content.byteLength,
-      file_name: name,
-      format_type: 'application/octet-stream',
-      l_updated_at: now,
-      l_created_at: now,
-    }));
-    const preFid = firstString(pre.fid, pre.file_id);
-    if (isFinished(pre)) {
-      await this.finishUpload(firstString(pre.task_id), firstString(pre.obj_key));
-      await this.confirmUploaded(parentId, name, content.byteLength, preFid);
-      return;
+  private async uploadNewFile(parentId: string, relativePath: string, name: string, content: Uint8Array): Promise<void> {
+    const contentHash = await sha256Hex(content);
+    const credential = this.options.credentialFingerprint ?? '';
+    const stored = this.options.getUploadSession?.(relativePath);
+    const resumable = isUsableUploadSession(stored, 'quark', relativePath, contentHash, content.byteLength, credential)
+      && stored?.quark
+      && stored.quark.partSize > 0
+      && stored.quark.totalParts === Math.max(1, Math.ceil(content.byteLength / stored.quark.partSize))
+      && stored.quark.etags.length <= stored.quark.totalParts
+      && stored.quark.etags.every((etag) => /^[a-f\d]{1,128}$/i.test(etag))
+      ? stored : undefined;
+
+    let taskId = '';
+    let authInfo = '';
+    let objectKey = '';
+    let bucket = '';
+    let uploadId = '';
+    let uploadHost = '';
+    let partSize = 4 * 1024 * 1024;
+    let callback = '{}';
+    let preFid: string | undefined;
+    let state: Sha1State = { ...INITIAL_SHA1_STATE };
+    let etags: string[] = [];
+
+    if (resumable?.quark) {
+      const saved = resumable.quark;
+      taskId = saved.taskId;
+      authInfo = saved.authInfo;
+      objectKey = saved.objectKey;
+      bucket = saved.bucket;
+      uploadId = saved.uploadId;
+      // Re-validate the saved host against the allowed OSS domains.
+      uploadHost = buildUploadHost(saved.bucket, saved.uploadHost);
+      partSize = saved.partSize;
+      callback = saved.callback;
+      etags = [...saved.etags];
+      if (saved.sha1State) state = { ...saved.sha1State };
+    } else {
+      if (stored && isUsableUploadSession(stored, 'quark', relativePath, contentHash, content.byteLength, credential)) {
+        await this.options.onUploadSessionChange?.(relativePath, null);
+      }
+      const now = Date.now();
+      const pre = asRecord(await this.api(`${DRIVE_API}/file/upload/pre`, 'POST', {}, {
+        ccp_hash_update: true,
+        parallel_upload: true,
+        pdir_fid: parentId,
+        dir_name: '',
+        size: content.byteLength,
+        file_name: name,
+        format_type: 'application/octet-stream',
+        l_updated_at: now,
+        l_created_at: now,
+      }));
+      preFid = firstString(pre.fid, pre.file_id);
+      if (isFinished(pre)) {
+        await this.finishUpload(firstString(pre.task_id), firstString(pre.obj_key));
+        await this.confirmUploaded(parentId, name, content.byteLength, preFid);
+        return;
+      }
+      taskId = requiredString(pre.task_id, '夸克预上传缺少 task_id');
+      authInfo = requiredString(pre.auth_info, '夸克预上传缺少 auth_info');
+      const hashReply = asRecord(await this.api(`${DRIVE_API}/file/update/hash`, 'POST', {}, {
+        task_id: taskId,
+        md5: md5Hex(content),
+        sha1: await sha1Hex(content),
+      }));
+      if (isFinished(hashReply)) {
+        await this.finishUpload(
+          firstString(hashReply.task_id, taskId),
+          firstString(hashReply.obj_key, pre.obj_key),
+        );
+        await this.confirmUploaded(
+          parentId,
+          name,
+          content.byteLength,
+          firstString(hashReply.fid, hashReply.file_id, hashReply.file, preFid),
+        );
+        return;
+      }
+      objectKey = requiredString(pre.obj_key, '夸克预上传缺少 obj_key');
+      bucket = requiredString(pre.bucket, '夸克预上传缺少 bucket');
+      uploadId = requiredString(pre.upload_id, '夸克预上传缺少 upload_id');
+      uploadHost = buildUploadHost(bucket, String(pre.upload_url ?? 'pds.quark.cn'));
+      partSize = positiveNumber(
+        asRecord(pre.metadata).part_size ?? pre.part_size ?? asRecord(pre.__envelope_metadata).part_size,
+      ) ?? 4 * 1024 * 1024;
+      callback = typeof pre.callback === 'string' ? pre.callback : JSON.stringify(pre.callback ?? {});
     }
-    const taskId = requiredString(pre.task_id, '夸克预上传缺少 task_id');
-    const authInfo = requiredString(pre.auth_info, '夸克预上传缺少 auth_info');
-    const hashReply = asRecord(await this.api(`${DRIVE_API}/file/update/hash`, 'POST', {}, {
-      task_id: taskId,
-      md5: md5Hex(content),
-      sha1: await sha1Hex(content),
-    }));
-    if (isFinished(hashReply)) {
-      await this.finishUpload(
-        firstString(hashReply.task_id, taskId),
-        firstString(hashReply.obj_key, pre.obj_key),
-      );
-      await this.confirmUploaded(
-        parentId,
-        name,
-        content.byteLength,
-        firstString(hashReply.fid, hashReply.file_id, hashReply.file, preFid),
-      );
-      return;
-    }
-    const objectKey = requiredString(pre.obj_key, '夸克预上传缺少 obj_key');
-    const bucket = requiredString(pre.bucket, '夸克预上传缺少 bucket');
-    const uploadId = requiredString(pre.upload_id, '夸克预上传缺少 upload_id');
-    const uploadHost = buildUploadHost(bucket, String(pre.upload_url ?? 'pds.quark.cn'));
-    const partSize = positiveNumber(
-      asRecord(pre.metadata).part_size ?? pre.part_size ?? asRecord(pre.__envelope_metadata).part_size,
-    ) ?? 4 * 1024 * 1024;
-    const callback = typeof pre.callback === 'string' ? pre.callback : JSON.stringify(pre.callback ?? {});
 
     const totalParts = Math.max(1, Math.ceil(content.byteLength / partSize));
     const supportsHashContext = partSize % 64 === 0;
-    let state: Sha1State = { ...INITIAL_SHA1_STATE };
-    const etags: string[] = [];
-    for (let partNumber = 1; partNumber <= totalParts; partNumber += 1) {
+    const persistSession = async () => {
+      await this.options.onUploadSessionChange?.(relativePath, {
+        provider: 'quark',
+        path: relativePath,
+        fingerprint: contentHash,
+        size: content.byteLength,
+        credentialFingerprint: credential,
+        quark: {
+          taskId, authInfo, objectKey, bucket, uploadId, uploadHost,
+          partSize, callback, totalParts,
+          etags: [...etags],
+          sha1State: supportsHashContext ? { ...state } : undefined,
+        },
+        updatedAt: Date.now(),
+      });
+    };
+    if (!resumable) await persistSession();
+
+    for (let partNumber = etags.length + 1; partNumber <= totalParts; partNumber += 1) {
       const start = (partNumber - 1) * partSize;
       const part = content.subarray(start, Math.min(start + partSize, content.byteLength));
       const hashContext = supportsHashContext && partNumber > 1 ? encodeSha1HashContext(state, start) : '';
@@ -375,6 +436,7 @@ export class QuarkCloudProvider implements CloudProvider {
       if (supportsHashContext && partNumber < totalParts) {
         state = updateSha1State(state, part);
       }
+      await persistSession();
     }
 
     if (etags.length > 0) {
@@ -419,6 +481,7 @@ export class QuarkCloudProvider implements CloudProvider {
     }
     await this.finishUpload(taskId, objectKey);
     await this.confirmUploaded(parentId, name, content.byteLength, preFid);
+    await this.options.onUploadSessionChange?.(relativePath, null);
   }
 
   private async signRequest(taskId: string, authInfo: string, authMeta: string): Promise<Record<string, unknown>> {

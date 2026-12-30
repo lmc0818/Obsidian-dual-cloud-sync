@@ -363,7 +363,7 @@ export async function buildMirrorPlan(input: MirrorPlanInput): Promise<MirrorPla
   };
 }
 
-function toTaskItem(op: MirrorOperation): SyncTaskItem {
+export function toTaskItem(op: MirrorOperation): SyncTaskItem {
   const canonical = op.path;
   return {
     path: canonical,

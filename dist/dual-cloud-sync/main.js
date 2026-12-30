@@ -373,6 +373,11 @@ function encodeSha1HashContext(state, processedBytes) {
   return btoa(JSON.stringify(payload));
 }
 
+// src/upload-session.ts
+function isUsableUploadSession(session, provider, path, fingerprint2, size, credentialFingerprint) {
+  return !!session && session.provider === provider && session.path === path && session.fingerprint === fingerprint2 && session.size === size && session.credentialFingerprint === credentialFingerprint && (provider === "baidu" ? !!session.baidu?.uploadId : !!session.quark?.uploadId);
+}
+
 // src/baidu/client.ts
 var API_HOSTS = ["pan.baidu.com", "pcs.baidu.com"];
 var PAN_API = "https://pan.baidu.com/rest/2.0/xpan";
@@ -550,24 +555,64 @@ var BaiduCloudProvider = class {
       chunks.push(new Uint8Array(0));
       blockList.push(md5Hex(new Uint8Array(0)));
     }
-    const precreate = this.readJson(await this.postForm(`${PAN_API}/file?method=precreate`, {
-      path: remotePath,
-      size: String(content.byteLength),
-      isdir: "0",
-      autoinit: "1",
-      rtype: "0",
-      block_list: JSON.stringify(blockList)
-    }));
-    if (precreate.errno !== 0) {
-      if (precreate.errno === -8) return;
-      throw this.authOrError(precreate.errno, `\u767E\u5EA6\u9884\u521B\u5EFA\u5931\u8D25\uFF1A${relativePath}`);
+    const contentHash = await sha256Hex(content);
+    const credential = this.options.credentialFingerprint ?? "";
+    const stored = this.options.getUploadSession?.(relativePath);
+    const resumable = isUsableUploadSession(stored, "baidu", relativePath, contentHash, content.byteLength, credential) && stored?.baidu?.chunkSize === CHUNK_SIZE && stored.baidu.blockList.length === blockList.length && stored.baidu.blockList.every((value, index) => value === blockList[index]) ? stored : void 0;
+    let uploadId;
+    let missing;
+    if (resumable?.baidu) {
+      try {
+        const resumed = this.readJson(await this.postForm(`${PAN_API}/file?method=precreate`, {
+          path: remotePath,
+          size: String(content.byteLength),
+          isdir: "0",
+          autoinit: "1",
+          rtype: "0",
+          uploadid: resumable.baidu.uploadId,
+          block_list: JSON.stringify(blockList)
+        }));
+        if (resumed.errno === 0 && resumed.return_type === 2) {
+          await this.options.onUploadSessionChange?.(relativePath, null);
+          return;
+        }
+        if (resumed.errno === 0 && resumed.return_type === 1 && resumed.uploadid === resumable.baidu.uploadId && Array.isArray(resumed.block_list)) {
+          uploadId = resumable.baidu.uploadId;
+          missing = resumed.block_list;
+        }
+      } catch {
+      }
     }
-    if (precreate.return_type === 2) return;
-    if (precreate.return_type !== 1 || typeof precreate.uploadid !== "string") {
-      throw new Error(`\u767E\u5EA6\u9884\u521B\u5EFA\u8FD4\u56DE\u5F02\u5E38\uFF1A${relativePath}`);
+    if (!uploadId) {
+      if (resumable) await this.options.onUploadSessionChange?.(relativePath, null);
+      const precreate = this.readJson(await this.postForm(`${PAN_API}/file?method=precreate`, {
+        path: remotePath,
+        size: String(content.byteLength),
+        isdir: "0",
+        autoinit: "1",
+        rtype: "0",
+        block_list: JSON.stringify(blockList)
+      }));
+      if (precreate.errno !== 0) {
+        if (precreate.errno === -8) return;
+        throw this.authOrError(precreate.errno, `\u767E\u5EA6\u9884\u521B\u5EFA\u5931\u8D25\uFF1A${relativePath}`);
+      }
+      if (precreate.return_type === 2) return;
+      if (precreate.return_type !== 1 || typeof precreate.uploadid !== "string") {
+        throw new Error(`\u767E\u5EA6\u9884\u521B\u5EFA\u8FD4\u56DE\u5F02\u5E38\uFF1A${relativePath}`);
+      }
+      uploadId = String(precreate.uploadid);
+      missing = precreate.block_list;
+      await this.options.onUploadSessionChange?.(relativePath, {
+        provider: "baidu",
+        path: relativePath,
+        fingerprint: contentHash,
+        size: content.byteLength,
+        credentialFingerprint: credential,
+        baidu: { uploadId, blockList, chunkSize: CHUNK_SIZE },
+        updatedAt: Date.now()
+      });
     }
-    const uploadId = String(precreate.uploadid);
-    const missing = precreate.block_list;
     if (!Array.isArray(missing) || missing.some((index) => !Number.isInteger(index) || index < 0 || index >= chunks.length)) {
       throw new Error(`\u767E\u5EA6\u8FD4\u56DE\u7684\u5206\u7247\u5217\u8868\u65E0\u6548\uFF1A${relativePath}`);
     }
@@ -583,10 +628,14 @@ var BaiduCloudProvider = class {
       block_list: JSON.stringify(blockList)
     }));
     if (committed.errno !== 0) {
-      if (committed.errno === -8) return;
+      if (committed.errno === -8) {
+        await this.options.onUploadSessionChange?.(relativePath, null);
+        return;
+      }
       throw this.authOrError(committed.errno, `\u767E\u5EA6\u63D0\u4EA4\u6587\u4EF6\u5931\u8D25\uFF1A${relativePath}`);
     }
     if (!committed.fs_id) throw new Error(`\u767E\u5EA6\u63D0\u4EA4\u54CD\u5E94\u7F3A\u5C11\u6587\u4EF6\u6807\u8BC6\uFF1A${relativePath}`);
+    await this.options.onUploadSessionChange?.(relativePath, null);
   }
   async delete(relativePath) {
     await this.ensureFreshToken();
@@ -1418,6 +1467,7 @@ var QuarkAuthenticationError = class extends Error {
 var QuarkCloudProvider = class {
   constructor(http, options) {
     this.http = http;
+    this.options = options;
     this.id = "quark";
     this.listPageSize = PAGE_SIZE;
     this.listConcurrency = LIST_CONCURRENCY2;
@@ -1595,7 +1645,7 @@ var QuarkCloudProvider = class {
       }
       await this.deleteByFid(existing.fid);
     }
-    await this.uploadNewFile(parentId, fileName, content);
+    await this.uploadNewFile(parentId, relativePath, fileName, content);
   }
   async delete(relativePath) {
     const root = await this.ensureRoot();
@@ -1621,58 +1671,112 @@ var QuarkCloudProvider = class {
       exclude_fids: []
     });
   }
-  async uploadNewFile(parentId, name, content) {
-    const now = Date.now();
-    const pre = asRecord(await this.api(`${DRIVE_API}/file/upload/pre`, "POST", {}, {
-      ccp_hash_update: true,
-      parallel_upload: true,
-      pdir_fid: parentId,
-      dir_name: "",
-      size: content.byteLength,
-      file_name: name,
-      format_type: "application/octet-stream",
-      l_updated_at: now,
-      l_created_at: now
-    }));
-    const preFid = firstString(pre.fid, pre.file_id);
-    if (isFinished(pre)) {
-      await this.finishUpload(firstString(pre.task_id), firstString(pre.obj_key));
-      await this.confirmUploaded(parentId, name, content.byteLength, preFid);
-      return;
+  async uploadNewFile(parentId, relativePath, name, content) {
+    const contentHash = await sha256Hex(content);
+    const credential = this.options.credentialFingerprint ?? "";
+    const stored = this.options.getUploadSession?.(relativePath);
+    const resumable = isUsableUploadSession(stored, "quark", relativePath, contentHash, content.byteLength, credential) && stored?.quark && stored.quark.partSize > 0 && stored.quark.totalParts === Math.max(1, Math.ceil(content.byteLength / stored.quark.partSize)) && stored.quark.etags.length <= stored.quark.totalParts && stored.quark.etags.every((etag) => /^[a-f\d]{1,128}$/i.test(etag)) ? stored : void 0;
+    let taskId = "";
+    let authInfo = "";
+    let objectKey = "";
+    let bucket = "";
+    let uploadId = "";
+    let uploadHost = "";
+    let partSize = 4 * 1024 * 1024;
+    let callback = "{}";
+    let preFid;
+    let state = { ...INITIAL_SHA1_STATE };
+    let etags = [];
+    if (resumable?.quark) {
+      const saved = resumable.quark;
+      taskId = saved.taskId;
+      authInfo = saved.authInfo;
+      objectKey = saved.objectKey;
+      bucket = saved.bucket;
+      uploadId = saved.uploadId;
+      uploadHost = buildUploadHost(saved.bucket, saved.uploadHost);
+      partSize = saved.partSize;
+      callback = saved.callback;
+      etags = [...saved.etags];
+      if (saved.sha1State) state = { ...saved.sha1State };
+    } else {
+      if (stored && isUsableUploadSession(stored, "quark", relativePath, contentHash, content.byteLength, credential)) {
+        await this.options.onUploadSessionChange?.(relativePath, null);
+      }
+      const now = Date.now();
+      const pre = asRecord(await this.api(`${DRIVE_API}/file/upload/pre`, "POST", {}, {
+        ccp_hash_update: true,
+        parallel_upload: true,
+        pdir_fid: parentId,
+        dir_name: "",
+        size: content.byteLength,
+        file_name: name,
+        format_type: "application/octet-stream",
+        l_updated_at: now,
+        l_created_at: now
+      }));
+      preFid = firstString(pre.fid, pre.file_id);
+      if (isFinished(pre)) {
+        await this.finishUpload(firstString(pre.task_id), firstString(pre.obj_key));
+        await this.confirmUploaded(parentId, name, content.byteLength, preFid);
+        return;
+      }
+      taskId = requiredString(pre.task_id, "\u5938\u514B\u9884\u4E0A\u4F20\u7F3A\u5C11 task_id");
+      authInfo = requiredString(pre.auth_info, "\u5938\u514B\u9884\u4E0A\u4F20\u7F3A\u5C11 auth_info");
+      const hashReply = asRecord(await this.api(`${DRIVE_API}/file/update/hash`, "POST", {}, {
+        task_id: taskId,
+        md5: md5Hex(content),
+        sha1: await sha1Hex(content)
+      }));
+      if (isFinished(hashReply)) {
+        await this.finishUpload(
+          firstString(hashReply.task_id, taskId),
+          firstString(hashReply.obj_key, pre.obj_key)
+        );
+        await this.confirmUploaded(
+          parentId,
+          name,
+          content.byteLength,
+          firstString(hashReply.fid, hashReply.file_id, hashReply.file, preFid)
+        );
+        return;
+      }
+      objectKey = requiredString(pre.obj_key, "\u5938\u514B\u9884\u4E0A\u4F20\u7F3A\u5C11 obj_key");
+      bucket = requiredString(pre.bucket, "\u5938\u514B\u9884\u4E0A\u4F20\u7F3A\u5C11 bucket");
+      uploadId = requiredString(pre.upload_id, "\u5938\u514B\u9884\u4E0A\u4F20\u7F3A\u5C11 upload_id");
+      uploadHost = buildUploadHost(bucket, String(pre.upload_url ?? "pds.quark.cn"));
+      partSize = positiveNumber(
+        asRecord(pre.metadata).part_size ?? pre.part_size ?? asRecord(pre.__envelope_metadata).part_size
+      ) ?? 4 * 1024 * 1024;
+      callback = typeof pre.callback === "string" ? pre.callback : JSON.stringify(pre.callback ?? {});
     }
-    const taskId = requiredString(pre.task_id, "\u5938\u514B\u9884\u4E0A\u4F20\u7F3A\u5C11 task_id");
-    const authInfo = requiredString(pre.auth_info, "\u5938\u514B\u9884\u4E0A\u4F20\u7F3A\u5C11 auth_info");
-    const hashReply = asRecord(await this.api(`${DRIVE_API}/file/update/hash`, "POST", {}, {
-      task_id: taskId,
-      md5: md5Hex(content),
-      sha1: await sha1Hex(content)
-    }));
-    if (isFinished(hashReply)) {
-      await this.finishUpload(
-        firstString(hashReply.task_id, taskId),
-        firstString(hashReply.obj_key, pre.obj_key)
-      );
-      await this.confirmUploaded(
-        parentId,
-        name,
-        content.byteLength,
-        firstString(hashReply.fid, hashReply.file_id, hashReply.file, preFid)
-      );
-      return;
-    }
-    const objectKey = requiredString(pre.obj_key, "\u5938\u514B\u9884\u4E0A\u4F20\u7F3A\u5C11 obj_key");
-    const bucket = requiredString(pre.bucket, "\u5938\u514B\u9884\u4E0A\u4F20\u7F3A\u5C11 bucket");
-    const uploadId = requiredString(pre.upload_id, "\u5938\u514B\u9884\u4E0A\u4F20\u7F3A\u5C11 upload_id");
-    const uploadHost = buildUploadHost(bucket, String(pre.upload_url ?? "pds.quark.cn"));
-    const partSize = positiveNumber(
-      asRecord(pre.metadata).part_size ?? pre.part_size ?? asRecord(pre.__envelope_metadata).part_size
-    ) ?? 4 * 1024 * 1024;
-    const callback = typeof pre.callback === "string" ? pre.callback : JSON.stringify(pre.callback ?? {});
     const totalParts = Math.max(1, Math.ceil(content.byteLength / partSize));
     const supportsHashContext = partSize % 64 === 0;
-    let state = { ...INITIAL_SHA1_STATE };
-    const etags = [];
-    for (let partNumber = 1; partNumber <= totalParts; partNumber += 1) {
+    const persistSession = async () => {
+      await this.options.onUploadSessionChange?.(relativePath, {
+        provider: "quark",
+        path: relativePath,
+        fingerprint: contentHash,
+        size: content.byteLength,
+        credentialFingerprint: credential,
+        quark: {
+          taskId,
+          authInfo,
+          objectKey,
+          bucket,
+          uploadId,
+          uploadHost,
+          partSize,
+          callback,
+          totalParts,
+          etags: [...etags],
+          sha1State: supportsHashContext ? { ...state } : void 0
+        },
+        updatedAt: Date.now()
+      });
+    };
+    if (!resumable) await persistSession();
+    for (let partNumber = etags.length + 1; partNumber <= totalParts; partNumber += 1) {
       const start = (partNumber - 1) * partSize;
       const part = content.subarray(start, Math.min(start + partSize, content.byteLength));
       const hashContext = supportsHashContext && partNumber > 1 ? encodeSha1HashContext(state, start) : "";
@@ -1713,6 +1817,7 @@ var QuarkCloudProvider = class {
       if (supportsHashContext && partNumber < totalParts) {
         state = updateSha1State(state, part);
       }
+      await persistSession();
     }
     if (etags.length > 0) {
       const xml = '<?xml version="1.0" encoding="UTF-8"?>\n<CompleteMultipartUpload>\n' + etags.map((etag, index) => `<Part><PartNumber>${index + 1}</PartNumber><ETag>"${etag}"</ETag></Part>`).join("\n") + "\n</CompleteMultipartUpload>";
@@ -1754,6 +1859,7 @@ var QuarkCloudProvider = class {
     }
     await this.finishUpload(taskId, objectKey);
     await this.confirmUploaded(parentId, name, content.byteLength, preFid);
+    await this.options.onUploadSessionChange?.(relativePath, null);
   }
   async signRequest(taskId, authInfo, authMeta) {
     return asRecord(await this.api(`${DRIVE_API}/file/upload/auth`, "POST", {}, {
@@ -4645,8 +4751,312 @@ var SyncProgressNotice = class {
   }
 };
 
-// src/settings.ts
-var import_obsidian4 = require("obsidian");
+// src/mirror.ts
+function isConflictCopyName2(name) {
+  return /\s\(conflict-[a-f\d]{8}\)(?:\.[^/]+)?$/i.test(name);
+}
+function isEligible2(path, configDir, excludePatterns) {
+  try {
+    validateVaultPath(path);
+  } catch {
+    return false;
+  }
+  const name = path.split("/").pop() ?? "";
+  if (isConflictCopyName2(name)) return false;
+  return isSyncablePath(path, 0, configDir, excludePatterns, Number.MAX_SAFE_INTEGER);
+}
+function readHash(bytes) {
+  return sha256Hex(bytes);
+}
+function snapshotOf(hash, size) {
+  return { hash, size };
+}
+async function buildMirrorPlan(input) {
+  const { local, remote, baseline, mode, configDir, excludePatterns, deviceId, now, readRemote } = input;
+  const localMap = /* @__PURE__ */ new Map();
+  const remoteMap = /* @__PURE__ */ new Map();
+  const skipped = [];
+  const conflicts = [];
+  for (const file of local) {
+    if (!isEligible2(file.path, configDir, excludePatterns)) continue;
+    localMap.set(pathKey(file.path), file);
+  }
+  for (const object of remote) {
+    if (object.path.startsWith("objects/") || object.path.startsWith("events/")) {
+      skipped.push({ path: object.path, reason: "\u65E7\u7248\u5BF9\u8C61\u76EE\u5F55\u5DF2\u5FFD\u7565\uFF0C\u53EF\u5728\u8BBE\u7F6E\u9875\u6E05\u7406" });
+      continue;
+    }
+    if (!isEligible2(object.path, configDir, excludePatterns)) {
+      skipped.push({ path: object.path, reason: "\u4E91\u7AEF\u4FDD\u7559\u975E\u540C\u6B65\u6587\u4EF6\uFF08\u975E\u6CD5\u8DEF\u5F84\u6216\u51B2\u7A81\u526F\u672C\uFF09" });
+      continue;
+    }
+    remoteMap.set(pathKey(object.path), object);
+  }
+  const keys = [.../* @__PURE__ */ new Set([...localMap.keys(), ...remoteMap.keys(), ...Object.keys(baseline)])].sort();
+  const operations = [];
+  const nextSnapshots = {};
+  for (const key of keys) {
+    const localFile = localMap.get(key);
+    const remoteFile = remoteMap.get(key);
+    const base = baseline[key];
+    if (!localFile && !remoteFile) {
+      continue;
+    }
+    const canonical = localFile?.path ?? remoteFile.path;
+    const localChanged = !!localFile && (!base || localFile.hash !== base.hash || localFile.size !== base.size);
+    let remoteHash;
+    let cachedBytes;
+    const hashProvesEqual = !!remoteFile && !!localFile && !!remoteFile.hash && !!localFile.md5 && remoteFile.hash.toLowerCase() === localFile.md5.toLowerCase();
+    const remoteEditedSinceSync = !!remoteFile && !!base && remoteFile.updatedAt !== void 0 && input.lastSyncedAt !== void 0 && input.lastSyncedAt !== null && remoteFile.updatedAt > input.lastSyncedAt;
+    const localUnchanged = !!base && !!localFile && localFile.hash === base.hash && localFile.size === base.size;
+    const remoteUnchanged = !!base && !!remoteFile && remoteFile.size === base.size && !remoteEditedSinceSync;
+    const bothUnchanged = localUnchanged && remoteUnchanged;
+    const listOnly = mode === "upload-list-only";
+    const needRemoteHash = !listOnly && !!remoteFile && !hashProvesEqual && (!bothUnchanged || mode === "receive-restore") && (!base || remoteFile.size !== base.size || !!localFile || remoteEditedSinceSync || mode === "receive-restore");
+    if (hashProvesEqual && localFile) {
+      remoteHash = localFile.hash;
+    } else if (remoteFile && needRemoteHash) {
+      cachedBytes = await readRemote(remoteFile.path);
+      remoteHash = await readHash(cachedBytes);
+    } else if (remoteFile && base && remoteFile.size === base.size) {
+      remoteHash = base.hash;
+    }
+    const remoteChanged = !!remoteFile && (!base || remoteFile.size !== base.size || remoteHash !== void 0 && remoteHash !== base.hash);
+    const push = (op) => {
+      operations.push(op);
+      if (op.action === "\u521B\u5EFA\u51B2\u7A81\u526F\u672C" || op.action === "\u521B\u5EFA\u4E91\u7AEF\u51B2\u7A81\u526F\u672C") {
+        conflicts.push(op.targetPath ?? op.path);
+      }
+    };
+    const add = (kind, action, message, extra = {}) => {
+      const op = {
+        kind,
+        path: canonical,
+        expectedLocalHash: localFile?.hash ?? null,
+        action,
+        message,
+        ...extra
+      };
+      push(op);
+    };
+    const keepBase = () => {
+      if (base) nextSnapshots[key] = base;
+    };
+    const clearBase = () => {
+      delete nextSnapshots[key];
+    };
+    const setBase = (hash, size) => {
+      nextSnapshots[key] = snapshotOf(hash, size);
+    };
+    if (localFile && remoteFile) {
+      const equalHash = remoteHash !== void 0 && localFile.hash === remoteHash && localFile.size === remoteFile.size;
+      if (equalHash) {
+        setBase(localFile.hash, localFile.size);
+      } else if (mode === "bidirectional") {
+        if (!localChanged && remoteChanged) {
+          add("download", "\u4E0B\u8F7D", `\u4E0B\u8F7D ${canonical}`, { payload: "remote", expectedRemoteHash: remoteHash });
+          setBase(remoteHash ?? localFile.hash, remoteFile.size);
+        } else if (localChanged && !remoteChanged) {
+          add("upload", "\u4E0A\u4F20", `\u4E0A\u4F20 ${canonical}`, { payload: "local" });
+          setBase(localFile.hash, localFile.size);
+        } else {
+          const tag = await conflictTag(`${localFile.hash}:${remoteHash ?? ""}:${deviceId}:${now}`);
+          const localConflict = conflictCopyPath(canonical, tag);
+          const remoteConflict = mirrorConflictCopyPath(canonical, tag);
+          const remoteTime = remoteFile.updatedAt ?? 0;
+          const localTime = localFile.mtime ?? 0;
+          const remoteWins = remoteTime > localTime;
+          if (remoteWins) {
+            add("write-local-conflict", "\u521B\u5EFA\u51B2\u7A81\u526F\u672C", `\u4FDD\u7559\u672C\u5730\u51B2\u7A81\u526F\u672C ${localConflict}`, {
+              targetPath: localConflict,
+              payload: "local",
+              expectedLocalHash: localFile.hash
+            });
+            add("write-remote-conflict", "\u521B\u5EFA\u4E91\u7AEF\u51B2\u7A81\u526F\u672C", `\u4FDD\u7559\u4E91\u7AEF\u51B2\u7A81\u526F\u672C ${remoteConflict}`, {
+              targetPath: remoteConflict,
+              payload: "local",
+              expectedLocalHash: localFile.hash
+            });
+            add("download", "\u4E0B\u8F7D", `\u4E0B\u8F7D\u4E91\u7AEF\u7248\u672C ${canonical}`, {
+              payload: "remote",
+              cachedBytes,
+              expectedRemoteHash: remoteHash
+            });
+            setBase(remoteHash ?? localFile.hash, remoteFile.size);
+          } else {
+            add("write-local-conflict", "\u521B\u5EFA\u51B2\u7A81\u526F\u672C", `\u4FDD\u7559\u4E91\u7AEF\u51B2\u7A81\u526F\u672C ${localConflict}`, {
+              targetPath: localConflict,
+              payload: "remote",
+              cachedBytes,
+              expectedLocalHash: localFile.hash
+            });
+            add("write-remote-conflict", "\u521B\u5EFA\u4E91\u7AEF\u51B2\u7A81\u526F\u672C", `\u4FDD\u7559\u4E91\u7AEF\u51B2\u7A81\u526F\u672C ${remoteConflict}`, {
+              targetPath: remoteConflict,
+              payload: "remote",
+              cachedBytes,
+              expectedLocalHash: localFile.hash
+            });
+            add("upload", "\u4E0A\u4F20", `\u4EE5\u672C\u5730\u7248\u672C\u8986\u76D6 ${canonical}`, { payload: "local" });
+            setBase(localFile.hash, localFile.size);
+          }
+        }
+      } else if (mode === "send-only") {
+        if (localChanged) {
+          if (remoteChanged) {
+            const tag = await conflictTag(`${localFile.hash}:${remoteHash ?? ""}:${deviceId}:${now}`);
+            const remoteConflict = mirrorConflictCopyPath(canonical, tag);
+            add("write-remote-conflict", "\u521B\u5EFA\u4E91\u7AEF\u51B2\u7A81\u526F\u672C", `\u4EC5\u53D1\u9001\uFF1A\u53E6\u5B58\u672C\u5730\u7248\u672C ${remoteConflict}`, {
+              targetPath: remoteConflict,
+              payload: "local",
+              expectedLocalHash: localFile.hash
+            });
+            keepBase();
+          } else {
+            add("upload", "\u4E0A\u4F20", `\u4E0A\u4F20 ${canonical}`, { payload: "local" });
+            setBase(localFile.hash, localFile.size);
+          }
+        } else {
+          keepBase();
+        }
+      } else if (mode === "send-overwrite") {
+        if (remoteChanged && cachedBytes) {
+          const tag = await conflictTag(`${localFile.hash}:${remoteHash ?? ""}:${deviceId}:${now}`);
+          const localConflict = conflictCopyPath(canonical, tag);
+          add("write-local-conflict", "\u521B\u5EFA\u51B2\u7A81\u526F\u672C", `\u4FDD\u5B58\u88AB\u8986\u76D6\u7684\u4E91\u7AEF\u7248\u672C ${localConflict}`, {
+            targetPath: localConflict,
+            payload: "remote",
+            cachedBytes,
+            expectedLocalHash: localFile.hash
+          });
+        }
+        add("upload", "\u4E0A\u4F20", `\u4EE5\u672C\u5730\u4E3A\u51C6\u8986\u76D6 ${canonical}`, { payload: "local" });
+        setBase(localFile.hash, localFile.size);
+      } else if (mode === "receive-only") {
+        if (remoteChanged) {
+          if (localChanged) {
+            const tag = await conflictTag(`${localFile.hash}:${remoteHash ?? ""}:${deviceId}:${now}`);
+            const localConflict = conflictCopyPath(canonical, tag);
+            add("write-local-conflict", "\u521B\u5EFA\u51B2\u7A81\u526F\u672C", `\u4EC5\u63A5\u6536\uFF1A\u53E6\u5B58\u4E91\u7AEF\u7248\u672C ${localConflict}`, {
+              targetPath: localConflict,
+              payload: "remote",
+              cachedBytes,
+              expectedLocalHash: localFile.hash
+            });
+            keepBase();
+          } else {
+            add("download", "\u4E0B\u8F7D", `\u4E0B\u8F7D ${canonical}`, {
+              payload: "remote",
+              cachedBytes,
+              expectedRemoteHash: remoteHash
+            });
+            setBase(remoteHash ?? localFile.hash, remoteFile.size);
+          }
+        } else {
+          keepBase();
+        }
+      } else if (mode === "receive-restore") {
+        if (localChanged) {
+          const tag = await conflictTag(`${localFile.hash}:${remoteHash ?? ""}:${deviceId}:${now}`);
+          const localConflict = conflictCopyPath(canonical, tag);
+          add("write-local-conflict", "\u521B\u5EFA\u51B2\u7A81\u526F\u672C", `\u4FDD\u5B58\u88AB\u8986\u76D6\u7684\u672C\u5730\u7248\u672C ${localConflict}`, {
+            targetPath: localConflict,
+            payload: "local",
+            expectedLocalHash: localFile.hash
+          });
+        }
+        add("download", "\u4E0B\u8F7D", `\u4EE5\u4E91\u7AEF\u4E3A\u51C6\u8FD8\u539F ${canonical}`, {
+          payload: "remote",
+          cachedBytes,
+          expectedRemoteHash: remoteHash
+        });
+        setBase(remoteHash ?? localFile.hash, remoteFile.size);
+      } else if (mode === "upload-list-only") {
+        if (localChanged) {
+          add("upload", "\u4E0A\u4F20", `\u4E0A\u4F20 ${canonical}`, { payload: "local" });
+          setBase(localFile.hash, localFile.size);
+        } else if (remoteChanged && base) {
+          clearBase();
+        } else {
+          keepBase();
+        }
+      }
+    } else if (localFile && !remoteFile) {
+      if (base && !localChanged) {
+        if (mode === "bidirectional" || mode === "receive-restore") {
+          add("delete-local", "\u5220\u9664\u672C\u5730", `\u5220\u9664\u672C\u5730 ${canonical}`, { expectedLocalHash: localFile.hash });
+          clearBase();
+        } else if (mode === "send-only" || mode === "send-overwrite" || mode === "upload-list-only") {
+          add("upload", "\u4E0A\u4F20", `\u91CD\u65B0\u4E0A\u4F20 ${canonical}`, { payload: "local" });
+          setBase(localFile.hash, localFile.size);
+        } else {
+          keepBase();
+        }
+      } else if (mode === "bidirectional" || mode === "send-only" || mode === "send-overwrite" || mode === "upload-list-only") {
+        add("upload", "\u4E0A\u4F20", `\u4E0A\u4F20 ${canonical}`, { payload: "local" });
+        setBase(localFile.hash, localFile.size);
+      } else {
+        clearBase();
+      }
+    } else if (remoteFile && !localFile) {
+      if (mode === "bidirectional" || mode === "send-overwrite") {
+        if (base && !remoteChanged) {
+          add("delete-remote", "\u5220\u9664\u4E91\u7AEF", `\u5220\u9664\u4E91\u7AEF ${canonical}`);
+          clearBase();
+        } else {
+          add("download", "\u4E0B\u8F7D", `\u4E0B\u8F7D ${canonical}`, {
+            payload: "remote",
+            cachedBytes,
+            expectedRemoteHash: remoteHash
+          });
+          setBase(remoteHash ?? "", remoteFile.size);
+        }
+      } else if (mode === "receive-only" || mode === "receive-restore") {
+        add("download", "\u4E0B\u8F7D", `\u4E0B\u8F7D ${canonical}`, {
+          payload: "remote",
+          cachedBytes,
+          expectedRemoteHash: remoteHash
+        });
+        setBase(remoteHash ?? "", remoteFile.size);
+      } else if (mode === "upload-list-only") {
+        if (base && remoteChanged) clearBase();
+        else keepBase();
+      } else {
+        keepBase();
+      }
+    }
+  }
+  return {
+    operations,
+    tasks: operations.map(toTaskItem),
+    nextSnapshots,
+    skipped,
+    conflicts,
+    errors: []
+  };
+}
+function toTaskItem(op) {
+  const canonical = op.path;
+  return {
+    path: canonical,
+    action: op.action,
+    localPath: op.kind === "write-local-conflict" ? op.targetPath ?? canonical : op.kind === "delete-remote" ? "\uFF08\u672C\u5730\u5DF2\u5220\u9664\uFF09" : canonical,
+    remotePath: op.kind === "write-remote-conflict" ? op.targetPath ?? canonical : op.kind === "delete-local" ? "\uFF08\u4E91\u7AEF\u5DF2\u5220\u9664\uFF09" : canonical
+  };
+}
+function mirrorConflictCopyPath(path, tag) {
+  validateVaultPath(path);
+  if (!/^[a-f\d]{8}$/i.test(tag)) throw new Error("\u51B2\u7A81\u6807\u8BC6\u65E0\u6548");
+  const slash = path.lastIndexOf("/");
+  const dir = slash >= 0 ? path.slice(0, slash + 1) : "";
+  const name = slash >= 0 ? path.slice(slash + 1) : path;
+  const dot = name.lastIndexOf(".");
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  const ext = dot > 0 ? name.slice(dot) : "";
+  return `${dir}${stem} (conflict-${tag})${ext}`;
+}
+async function conflictTag(seed) {
+  return (await sha256Hex(new TextEncoder().encode(seed))).slice(0, 8);
+}
 
 // src/sync-modes.ts
 var SYNC_MODES = [
@@ -4731,7 +5141,117 @@ function getSyncModeDefinition(id) {
   return SYNC_MODES.find((mode) => mode.id === id) ?? SYNC_MODES[0];
 }
 
+// src/resume.ts
+async function computeResumeFingerprint(input) {
+  const payload = {
+    provider: input.provider,
+    mode: input.mode,
+    deviceId: input.deviceId,
+    configDir: input.configDir,
+    excludePatterns: [...input.excludePatterns],
+    maxFileBytes: input.maxFileBytes
+  };
+  return sha256Hex(new TextEncoder().encode(JSON.stringify(payload)));
+}
+function stripCachedBytes(operations) {
+  return operations.map((op) => {
+    const { cachedBytes: _cachedBytes, ...stored } = op;
+    return stored;
+  });
+}
+function computePendingPaths(operations, scanEntries, scanRemote) {
+  const localByPath = new Map(scanEntries.map((file) => [file.path, file]));
+  const remoteByPath = new Map(scanRemote.map((object) => [object.path, object]));
+  const seen = /* @__PURE__ */ new Set();
+  const expectations = [];
+  for (const op of operations) {
+    if (seen.has(op.path)) continue;
+    seen.add(op.path);
+    const local = localByPath.get(op.path);
+    const remote = remoteByPath.get(op.path);
+    expectations.push({
+      path: op.path,
+      local: local ? { size: local.size, mtime: local.mtime } : null,
+      remote: remote ? { size: remote.size, updatedAt: remote.updatedAt } : null
+    });
+  }
+  return expectations;
+}
+function sameLightEntry(current, expected) {
+  if (!current && !expected) return true;
+  if (!current || !expected) return false;
+  if (current.size !== expected.size) return false;
+  if (expected.mtime !== void 0 && current.mtime !== expected.mtime) return false;
+  if (expected.updatedAt !== void 0 && current.updatedAt !== expected.updatedAt) return false;
+  return true;
+}
+async function prepareResume(options) {
+  const { provider, state, io } = options;
+  const checkpoint = state.resume?.checkpoint;
+  const discard = async () => {
+    if (state.resume) delete state.resume.checkpoint;
+    await options.onCheckpoint?.({ completed: 0, total: checkpoint?.total ?? 0, remaining: [] });
+    return null;
+  };
+  if (!checkpoint || !Array.isArray(checkpoint.operations) || checkpoint.operations.length === 0 || !Array.isArray(checkpoint.pendingPaths)) {
+    return discard();
+  }
+  const mode = options.mode ?? DEFAULT_SYNC_MODE;
+  const fingerprint2 = await computeResumeFingerprint({
+    provider: provider.id,
+    mode,
+    deviceId: options.deviceId,
+    configDir: io.configDir,
+    excludePatterns: options.excludePatterns,
+    maxFileBytes: options.maxFileBytes
+  });
+  if (fingerprint2 !== checkpoint.fingerprint) return discard();
+  const startedAt = Date.now();
+  const now = options.now ?? startedAt;
+  const entries = await io.listFiles();
+  options.onScan?.({
+    phase: "local",
+    path: "\u6B63\u5728\u6821\u9A8C\u4E0A\u6B21\u4E2D\u65AD\u4F4D\u7F6E\u2026",
+    completed: entries.length,
+    total: entries.length,
+    discovered: entries.length
+  });
+  const remote = await provider.listAll();
+  const localByPath = new Map(entries.map((file) => [file.path, file]));
+  const remoteByPath = new Map(remote.map((object) => [object.path, object]));
+  const intact = checkpoint.pendingPaths.every((expected) => sameLightEntry(localByPath.get(expected.path), expected.local) && sameLightEntry(remoteByPath.get(expected.path), expected.remote));
+  if (!intact) return discard();
+  const operations = checkpoint.operations.map((op) => ({ ...op }));
+  const tasks = operations.map(toTaskItem);
+  const plan = {
+    operations,
+    tasks,
+    // Resume applies only the remaining operations; every untouched baseline
+    // key is preserved verbatim.
+    nextSnapshots: { ...state.snapshots },
+    skipped: [],
+    conflicts: [],
+    errors: []
+  };
+  options.onPlan?.(tasks);
+  return {
+    provider,
+    state,
+    io,
+    plan,
+    tasks,
+    startedAt,
+    now,
+    clock: options.now === void 0 ? "wall" : "injected",
+    resumeFingerprint: fingerprint2,
+    resumeCheckpoint: checkpoint,
+    scanEntries: entries,
+    scanRemote: remote
+  };
+}
+
 // src/settings.ts
+var import_obsidian4 = require("obsidian");
 var BAIDU_CONSOLE_URL = "https://pan.baidu.com/union";
 var DualCloudSyncSettingTab = class extends import_obsidian4.PluginSettingTab {
   constructor(app, plugin) {
@@ -5199,313 +5719,6 @@ var plaintextCodec = {
   contentHash: sha256Hex
 };
 
-// src/mirror.ts
-function isConflictCopyName2(name) {
-  return /\s\(conflict-[a-f\d]{8}\)(?:\.[^/]+)?$/i.test(name);
-}
-function isEligible2(path, configDir, excludePatterns) {
-  try {
-    validateVaultPath(path);
-  } catch {
-    return false;
-  }
-  const name = path.split("/").pop() ?? "";
-  if (isConflictCopyName2(name)) return false;
-  return isSyncablePath(path, 0, configDir, excludePatterns, Number.MAX_SAFE_INTEGER);
-}
-function readHash(bytes) {
-  return sha256Hex(bytes);
-}
-function snapshotOf(hash, size) {
-  return { hash, size };
-}
-async function buildMirrorPlan(input) {
-  const { local, remote, baseline, mode, configDir, excludePatterns, deviceId, now, readRemote } = input;
-  const localMap = /* @__PURE__ */ new Map();
-  const remoteMap = /* @__PURE__ */ new Map();
-  const skipped = [];
-  const conflicts = [];
-  for (const file of local) {
-    if (!isEligible2(file.path, configDir, excludePatterns)) continue;
-    localMap.set(pathKey(file.path), file);
-  }
-  for (const object of remote) {
-    if (object.path.startsWith("objects/") || object.path.startsWith("events/")) {
-      skipped.push({ path: object.path, reason: "\u65E7\u7248\u5BF9\u8C61\u76EE\u5F55\u5DF2\u5FFD\u7565\uFF0C\u53EF\u5728\u8BBE\u7F6E\u9875\u6E05\u7406" });
-      continue;
-    }
-    if (!isEligible2(object.path, configDir, excludePatterns)) {
-      skipped.push({ path: object.path, reason: "\u4E91\u7AEF\u4FDD\u7559\u975E\u540C\u6B65\u6587\u4EF6\uFF08\u975E\u6CD5\u8DEF\u5F84\u6216\u51B2\u7A81\u526F\u672C\uFF09" });
-      continue;
-    }
-    remoteMap.set(pathKey(object.path), object);
-  }
-  const keys = [.../* @__PURE__ */ new Set([...localMap.keys(), ...remoteMap.keys(), ...Object.keys(baseline)])].sort();
-  const operations = [];
-  const nextSnapshots = {};
-  for (const key of keys) {
-    const localFile = localMap.get(key);
-    const remoteFile = remoteMap.get(key);
-    const base = baseline[key];
-    if (!localFile && !remoteFile) {
-      continue;
-    }
-    const canonical = localFile?.path ?? remoteFile.path;
-    const localChanged = !!localFile && (!base || localFile.hash !== base.hash || localFile.size !== base.size);
-    let remoteHash;
-    let cachedBytes;
-    const hashProvesEqual = !!remoteFile && !!localFile && !!remoteFile.hash && !!localFile.md5 && remoteFile.hash.toLowerCase() === localFile.md5.toLowerCase();
-    const remoteEditedSinceSync = !!remoteFile && !!base && remoteFile.updatedAt !== void 0 && input.lastSyncedAt !== void 0 && input.lastSyncedAt !== null && remoteFile.updatedAt > input.lastSyncedAt;
-    const localUnchanged = !!base && !!localFile && localFile.hash === base.hash && localFile.size === base.size;
-    const remoteUnchanged = !!base && !!remoteFile && remoteFile.size === base.size && !remoteEditedSinceSync;
-    const bothUnchanged = localUnchanged && remoteUnchanged;
-    const listOnly = mode === "upload-list-only";
-    const needRemoteHash = !listOnly && !!remoteFile && !hashProvesEqual && (!bothUnchanged || mode === "receive-restore") && (!base || remoteFile.size !== base.size || !!localFile || remoteEditedSinceSync || mode === "receive-restore");
-    if (hashProvesEqual && localFile) {
-      remoteHash = localFile.hash;
-    } else if (remoteFile && needRemoteHash) {
-      cachedBytes = await readRemote(remoteFile.path);
-      remoteHash = await readHash(cachedBytes);
-    } else if (remoteFile && base && remoteFile.size === base.size) {
-      remoteHash = base.hash;
-    }
-    const remoteChanged = !!remoteFile && (!base || remoteFile.size !== base.size || remoteHash !== void 0 && remoteHash !== base.hash);
-    const push = (op) => {
-      operations.push(op);
-      if (op.action === "\u521B\u5EFA\u51B2\u7A81\u526F\u672C" || op.action === "\u521B\u5EFA\u4E91\u7AEF\u51B2\u7A81\u526F\u672C") {
-        conflicts.push(op.targetPath ?? op.path);
-      }
-    };
-    const add = (kind, action, message, extra = {}) => {
-      const op = {
-        kind,
-        path: canonical,
-        expectedLocalHash: localFile?.hash ?? null,
-        action,
-        message,
-        ...extra
-      };
-      push(op);
-    };
-    const keepBase = () => {
-      if (base) nextSnapshots[key] = base;
-    };
-    const clearBase = () => {
-      delete nextSnapshots[key];
-    };
-    const setBase = (hash, size) => {
-      nextSnapshots[key] = snapshotOf(hash, size);
-    };
-    if (localFile && remoteFile) {
-      const equalHash = remoteHash !== void 0 && localFile.hash === remoteHash && localFile.size === remoteFile.size;
-      if (equalHash) {
-        setBase(localFile.hash, localFile.size);
-      } else if (mode === "bidirectional") {
-        if (!localChanged && remoteChanged) {
-          add("download", "\u4E0B\u8F7D", `\u4E0B\u8F7D ${canonical}`, { payload: "remote", expectedRemoteHash: remoteHash });
-          setBase(remoteHash ?? localFile.hash, remoteFile.size);
-        } else if (localChanged && !remoteChanged) {
-          add("upload", "\u4E0A\u4F20", `\u4E0A\u4F20 ${canonical}`, { payload: "local" });
-          setBase(localFile.hash, localFile.size);
-        } else {
-          const tag = await conflictTag(`${localFile.hash}:${remoteHash ?? ""}:${deviceId}:${now}`);
-          const localConflict = conflictCopyPath(canonical, tag);
-          const remoteConflict = mirrorConflictCopyPath(canonical, tag);
-          const remoteTime = remoteFile.updatedAt ?? 0;
-          const localTime = localFile.mtime ?? 0;
-          const remoteWins = remoteTime > localTime;
-          if (remoteWins) {
-            add("write-local-conflict", "\u521B\u5EFA\u51B2\u7A81\u526F\u672C", `\u4FDD\u7559\u672C\u5730\u51B2\u7A81\u526F\u672C ${localConflict}`, {
-              targetPath: localConflict,
-              payload: "local",
-              expectedLocalHash: localFile.hash
-            });
-            add("write-remote-conflict", "\u521B\u5EFA\u4E91\u7AEF\u51B2\u7A81\u526F\u672C", `\u4FDD\u7559\u4E91\u7AEF\u51B2\u7A81\u526F\u672C ${remoteConflict}`, {
-              targetPath: remoteConflict,
-              payload: "local",
-              expectedLocalHash: localFile.hash
-            });
-            add("download", "\u4E0B\u8F7D", `\u4E0B\u8F7D\u4E91\u7AEF\u7248\u672C ${canonical}`, {
-              payload: "remote",
-              cachedBytes,
-              expectedRemoteHash: remoteHash
-            });
-            setBase(remoteHash ?? localFile.hash, remoteFile.size);
-          } else {
-            add("write-local-conflict", "\u521B\u5EFA\u51B2\u7A81\u526F\u672C", `\u4FDD\u7559\u4E91\u7AEF\u51B2\u7A81\u526F\u672C ${localConflict}`, {
-              targetPath: localConflict,
-              payload: "remote",
-              cachedBytes,
-              expectedLocalHash: localFile.hash
-            });
-            add("write-remote-conflict", "\u521B\u5EFA\u4E91\u7AEF\u51B2\u7A81\u526F\u672C", `\u4FDD\u7559\u4E91\u7AEF\u51B2\u7A81\u526F\u672C ${remoteConflict}`, {
-              targetPath: remoteConflict,
-              payload: "remote",
-              cachedBytes,
-              expectedLocalHash: localFile.hash
-            });
-            add("upload", "\u4E0A\u4F20", `\u4EE5\u672C\u5730\u7248\u672C\u8986\u76D6 ${canonical}`, { payload: "local" });
-            setBase(localFile.hash, localFile.size);
-          }
-        }
-      } else if (mode === "send-only") {
-        if (localChanged) {
-          if (remoteChanged) {
-            const tag = await conflictTag(`${localFile.hash}:${remoteHash ?? ""}:${deviceId}:${now}`);
-            const remoteConflict = mirrorConflictCopyPath(canonical, tag);
-            add("write-remote-conflict", "\u521B\u5EFA\u4E91\u7AEF\u51B2\u7A81\u526F\u672C", `\u4EC5\u53D1\u9001\uFF1A\u53E6\u5B58\u672C\u5730\u7248\u672C ${remoteConflict}`, {
-              targetPath: remoteConflict,
-              payload: "local",
-              expectedLocalHash: localFile.hash
-            });
-            keepBase();
-          } else {
-            add("upload", "\u4E0A\u4F20", `\u4E0A\u4F20 ${canonical}`, { payload: "local" });
-            setBase(localFile.hash, localFile.size);
-          }
-        } else {
-          keepBase();
-        }
-      } else if (mode === "send-overwrite") {
-        if (remoteChanged && cachedBytes) {
-          const tag = await conflictTag(`${localFile.hash}:${remoteHash ?? ""}:${deviceId}:${now}`);
-          const localConflict = conflictCopyPath(canonical, tag);
-          add("write-local-conflict", "\u521B\u5EFA\u51B2\u7A81\u526F\u672C", `\u4FDD\u5B58\u88AB\u8986\u76D6\u7684\u4E91\u7AEF\u7248\u672C ${localConflict}`, {
-            targetPath: localConflict,
-            payload: "remote",
-            cachedBytes,
-            expectedLocalHash: localFile.hash
-          });
-        }
-        add("upload", "\u4E0A\u4F20", `\u4EE5\u672C\u5730\u4E3A\u51C6\u8986\u76D6 ${canonical}`, { payload: "local" });
-        setBase(localFile.hash, localFile.size);
-      } else if (mode === "receive-only") {
-        if (remoteChanged) {
-          if (localChanged) {
-            const tag = await conflictTag(`${localFile.hash}:${remoteHash ?? ""}:${deviceId}:${now}`);
-            const localConflict = conflictCopyPath(canonical, tag);
-            add("write-local-conflict", "\u521B\u5EFA\u51B2\u7A81\u526F\u672C", `\u4EC5\u63A5\u6536\uFF1A\u53E6\u5B58\u4E91\u7AEF\u7248\u672C ${localConflict}`, {
-              targetPath: localConflict,
-              payload: "remote",
-              cachedBytes,
-              expectedLocalHash: localFile.hash
-            });
-            keepBase();
-          } else {
-            add("download", "\u4E0B\u8F7D", `\u4E0B\u8F7D ${canonical}`, {
-              payload: "remote",
-              cachedBytes,
-              expectedRemoteHash: remoteHash
-            });
-            setBase(remoteHash ?? localFile.hash, remoteFile.size);
-          }
-        } else {
-          keepBase();
-        }
-      } else if (mode === "receive-restore") {
-        if (localChanged) {
-          const tag = await conflictTag(`${localFile.hash}:${remoteHash ?? ""}:${deviceId}:${now}`);
-          const localConflict = conflictCopyPath(canonical, tag);
-          add("write-local-conflict", "\u521B\u5EFA\u51B2\u7A81\u526F\u672C", `\u4FDD\u5B58\u88AB\u8986\u76D6\u7684\u672C\u5730\u7248\u672C ${localConflict}`, {
-            targetPath: localConflict,
-            payload: "local",
-            expectedLocalHash: localFile.hash
-          });
-        }
-        add("download", "\u4E0B\u8F7D", `\u4EE5\u4E91\u7AEF\u4E3A\u51C6\u8FD8\u539F ${canonical}`, {
-          payload: "remote",
-          cachedBytes,
-          expectedRemoteHash: remoteHash
-        });
-        setBase(remoteHash ?? localFile.hash, remoteFile.size);
-      } else if (mode === "upload-list-only") {
-        if (localChanged) {
-          add("upload", "\u4E0A\u4F20", `\u4E0A\u4F20 ${canonical}`, { payload: "local" });
-          setBase(localFile.hash, localFile.size);
-        } else if (remoteChanged && base) {
-          clearBase();
-        } else {
-          keepBase();
-        }
-      }
-    } else if (localFile && !remoteFile) {
-      if (base && !localChanged) {
-        if (mode === "bidirectional" || mode === "receive-restore") {
-          add("delete-local", "\u5220\u9664\u672C\u5730", `\u5220\u9664\u672C\u5730 ${canonical}`, { expectedLocalHash: localFile.hash });
-          clearBase();
-        } else if (mode === "send-only" || mode === "send-overwrite" || mode === "upload-list-only") {
-          add("upload", "\u4E0A\u4F20", `\u91CD\u65B0\u4E0A\u4F20 ${canonical}`, { payload: "local" });
-          setBase(localFile.hash, localFile.size);
-        } else {
-          keepBase();
-        }
-      } else if (mode === "bidirectional" || mode === "send-only" || mode === "send-overwrite" || mode === "upload-list-only") {
-        add("upload", "\u4E0A\u4F20", `\u4E0A\u4F20 ${canonical}`, { payload: "local" });
-        setBase(localFile.hash, localFile.size);
-      } else {
-        clearBase();
-      }
-    } else if (remoteFile && !localFile) {
-      if (mode === "bidirectional" || mode === "send-overwrite") {
-        if (base && !remoteChanged) {
-          add("delete-remote", "\u5220\u9664\u4E91\u7AEF", `\u5220\u9664\u4E91\u7AEF ${canonical}`);
-          clearBase();
-        } else {
-          add("download", "\u4E0B\u8F7D", `\u4E0B\u8F7D ${canonical}`, {
-            payload: "remote",
-            cachedBytes,
-            expectedRemoteHash: remoteHash
-          });
-          setBase(remoteHash ?? "", remoteFile.size);
-        }
-      } else if (mode === "receive-only" || mode === "receive-restore") {
-        add("download", "\u4E0B\u8F7D", `\u4E0B\u8F7D ${canonical}`, {
-          payload: "remote",
-          cachedBytes,
-          expectedRemoteHash: remoteHash
-        });
-        setBase(remoteHash ?? "", remoteFile.size);
-      } else if (mode === "upload-list-only") {
-        if (base && remoteChanged) clearBase();
-        else keepBase();
-      } else {
-        keepBase();
-      }
-    }
-  }
-  return {
-    operations,
-    tasks: operations.map(toTaskItem),
-    nextSnapshots,
-    skipped,
-    conflicts,
-    errors: []
-  };
-}
-function toTaskItem(op) {
-  const canonical = op.path;
-  return {
-    path: canonical,
-    action: op.action,
-    localPath: op.kind === "write-local-conflict" ? op.targetPath ?? canonical : op.kind === "delete-remote" ? "\uFF08\u672C\u5730\u5DF2\u5220\u9664\uFF09" : canonical,
-    remotePath: op.kind === "write-remote-conflict" ? op.targetPath ?? canonical : op.kind === "delete-local" ? "\uFF08\u4E91\u7AEF\u5DF2\u5220\u9664\uFF09" : canonical
-  };
-}
-function mirrorConflictCopyPath(path, tag) {
-  validateVaultPath(path);
-  if (!/^[a-f\d]{8}$/i.test(tag)) throw new Error("\u51B2\u7A81\u6807\u8BC6\u65E0\u6548");
-  const slash = path.lastIndexOf("/");
-  const dir = slash >= 0 ? path.slice(0, slash + 1) : "";
-  const name = slash >= 0 ? path.slice(slash + 1) : path;
-  const dot = name.lastIndexOf(".");
-  const stem = dot > 0 ? name.slice(0, dot) : name;
-  const ext = dot > 0 ? name.slice(dot) : "";
-  return `${dir}${stem} (conflict-${tag})${ext}`;
-}
-async function conflictTag(seed) {
-  return (await sha256Hex(new TextEncoder().encode(seed))).slice(0, 8);
-}
-
 // src/sync-engine.ts
 var SyncCancelledError = class extends Error {
   constructor(message = "\u540C\u6B65\u5DF2\u505C\u6B62\uFF0C\u5DF2\u5B8C\u6210\u6587\u4EF6\u7684\u8FDB\u5EA6\u5DF2\u4FDD\u5B58\uFF0C\u4E0B\u6B21\u540C\u6B65\u5C06\u4ECE\u6B64\u7EE7\u7EED") {
@@ -5584,8 +5797,28 @@ async function prepareSync(options) {
     }
   });
   checkCancel(options);
+  const resumeFingerprint = await computeResumeFingerprint({
+    provider: provider.id,
+    mode: options.mode ?? DEFAULT_SYNC_MODE,
+    deviceId: options.deviceId,
+    configDir: io.configDir,
+    excludePatterns: options.excludePatterns,
+    maxFileBytes: options.maxFileBytes
+  });
   options.onPlan?.(plan.tasks);
-  return { provider, state, io, plan, tasks: plan.tasks, startedAt, now, clock: options.now === void 0 ? "wall" : "injected" };
+  return {
+    provider,
+    state,
+    io,
+    plan,
+    tasks: plan.tasks,
+    startedAt,
+    now,
+    clock: options.now === void 0 ? "wall" : "injected",
+    resumeFingerprint,
+    scanEntries: entries,
+    scanRemote: remote
+  };
 }
 async function executeSync(prepared, hooks = {}) {
   const { provider, state, io, plan } = prepared;
@@ -5613,14 +5846,30 @@ async function executeSync(prepared, hooks = {}) {
     }
     touched.add(key);
   };
-  const checkpoint = async () => {
-    if (hooks.onCheckpoint) await hooks.onCheckpoint();
-  };
   let completed = 0;
   const total = plan.operations.length;
+  const checkpointStartedAt = prepared.resumeCheckpoint?.startedAt ?? prepared.startedAt;
+  const checkpointTotal = prepared.resumeCheckpoint?.total ?? total;
+  const checkpointBaseCompleted = prepared.resumeCheckpoint?.completed ?? 0;
   const report = (path, action, message) => {
     completed += 1;
     hooks.onApply?.({ path, action, completed, total, message });
+  };
+  const checkpoint = async () => {
+    if (!prepared.resumeFingerprint) return;
+    const overallCompleted = checkpointBaseCompleted + completed;
+    const remaining = stripCachedBytes(plan.operations.slice(completed));
+    if (!state.resume) state.resume = { uploads: {} };
+    state.resume.checkpoint = {
+      fingerprint: prepared.resumeFingerprint,
+      pendingPaths: computePendingPaths(remaining, prepared.scanEntries, prepared.scanRemote),
+      operations: remaining,
+      completed: overallCompleted,
+      total: checkpointTotal,
+      startedAt: checkpointStartedAt,
+      updatedAt: Date.now()
+    };
+    await hooks.onCheckpoint?.({ completed: overallCompleted, total: checkpointTotal, remaining });
   };
   for (const op of plan.operations) {
     checkCancel(hooks);
@@ -5635,37 +5884,41 @@ async function executeSync(prepared, hooks = {}) {
       await provider.write(op.path, payload, { overwrite: true });
       const hash = await sha256Hex(payload);
       commit(key, snapshot(hash, payload.byteLength));
-      await checkpoint();
       summary.uploaded += 1;
       report(op.path, op.action, op.message);
+      await checkpoint();
     } else if (op.kind === "download") {
       const applied = await io.writeAtomic(op.path, payload, op.expectedLocalHash);
       if (applied) {
         commit(key, snapshot(op.expectedRemoteHash ?? await sha256Hex(payload), payload.byteLength));
-        await checkpoint();
         summary.downloaded += 1;
+        report(op.path, op.action, op.message);
+        await checkpoint();
       } else {
         restoreBase();
         summary.skipped.push({ path: op.path, reason: "\u626B\u63CF\u540E\u672C\u5730\u6587\u4EF6\u88AB\u4FEE\u6539\uFF0C\u5DF2\u4FDD\u7559\u672C\u5730\u7248\u672C\u5F85\u4E0B\u8F6E\u5904\u7406" });
+        report(op.path, op.action, op.message);
       }
-      report(op.path, op.action, op.message);
     } else if (op.kind === "delete-local") {
       const removed = await io.remove(op.path, op.expectedLocalHash);
       if (removed) {
         commit(key, void 0);
-        await checkpoint();
         summary.deleted += 1;
-      } else if (op.expectedLocalHash !== null) {
-        restoreBase();
-        summary.skipped.push({ path: op.path, reason: "\u626B\u63CF\u540E\u672C\u5730\u6587\u4EF6\u88AB\u4FEE\u6539\uFF0C\u5DF2\u53D6\u6D88\u5220\u9664\u5F85\u4E0B\u8F6E\u5904\u7406" });
+        report(op.path, op.action, op.message);
+        await checkpoint();
+      } else {
+        if (op.expectedLocalHash !== null) {
+          restoreBase();
+          summary.skipped.push({ path: op.path, reason: "\u626B\u63CF\u540E\u672C\u5730\u6587\u4EF6\u88AB\u4FEE\u6539\uFF0C\u5DF2\u53D6\u6D88\u5220\u9664\u5F85\u4E0B\u8F6E\u5904\u7406" });
+        }
+        report(op.path, op.action, op.message);
       }
-      report(op.path, op.action, op.message);
     } else if (op.kind === "delete-remote") {
       await provider.delete(op.path);
       commit(key, void 0);
-      await checkpoint();
       summary.deleted += 1;
       report(op.path, op.action, op.message);
+      await checkpoint();
     } else if (op.kind === "write-local-conflict") {
       const applied = await io.writeAtomic(op.targetPath, payload, null);
       if (!applied) throw new Error(`\u51B2\u7A81\u526F\u672C\u5199\u5165\u5931\u8D25\uFF1A${op.targetPath}`);
@@ -5679,6 +5932,10 @@ async function executeSync(prepared, hooks = {}) {
   }
   for (const key of Object.keys(state.snapshots)) {
     if (!touched.has(key) && !(key in plan.nextSnapshots)) delete state.snapshots[key];
+  }
+  if (state.resume?.checkpoint) {
+    delete state.resume.checkpoint;
+    await hooks.onCheckpoint?.({ completed: checkpointTotal, total: checkpointTotal, remaining: [] });
   }
   state.lastSyncedAt = prepared.clock === "injected" ? prepared.now : Date.now();
   state.initialSyncConfirmed = true;
@@ -6166,6 +6423,28 @@ var SECRET_KEYS = {
   baiduTokens: "dual-cloud-sync-baidu-tokens",
   quarkCookie: "dual-cloud-sync-quark-cookie"
 };
+function normalizeResumeState(saved) {
+  if (!saved || typeof saved !== "object") return void 0;
+  const raw = saved;
+  const uploads = {};
+  for (const [key, session] of Object.entries(raw.uploads ?? {})) {
+    if (session && typeof session === "object" && (session.provider === "baidu" || session.provider === "quark") && typeof session.path === "string" && typeof session.fingerprint === "string" && typeof session.size === "number") {
+      uploads[key] = session;
+    }
+  }
+  const cp = raw.checkpoint;
+  const operations = cp && typeof cp === "object" && Array.isArray(cp.operations) ? cp.operations.filter((op) => !!op && typeof op === "object" && typeof op.kind === "string" && typeof op.path === "string" && typeof op.action === "string") : [];
+  const checkpoint = cp && typeof cp === "object" && typeof cp.fingerprint === "string" && Array.isArray(cp.pendingPaths) && operations.length > 0 ? {
+    fingerprint: cp.fingerprint,
+    pendingPaths: cp.pendingPaths,
+    operations,
+    completed: Number(cp.completed) || 0,
+    total: Number(cp.total) || operations.length,
+    startedAt: Number(cp.startedAt) || Date.now(),
+    updatedAt: Number(cp.updatedAt) || Date.now()
+  } : void 0;
+  return checkpoint || Object.keys(uploads).length > 0 ? { uploads, checkpoint } : void 0;
+}
 function normalizeProviderState(saved) {
   const raw = saved ?? {};
   const snapshots = {};
@@ -6175,11 +6454,13 @@ function normalizeProviderState(saved) {
       snapshots[key] = { hash: entry.hash.toLowerCase(), size: Number(entry.size) || 0 };
     }
   }
+  const resume = normalizeResumeState(raw.resume);
   return {
     initialSyncConfirmed: Boolean(raw.initialSyncConfirmed),
     lastSyncedAt: typeof raw.lastSyncedAt === "number" ? raw.lastSyncedAt : null,
     snapshots,
-    pendingConflictNotice: Array.isArray(raw.pendingConflictNotice) ? raw.pendingConflictNotice.filter((item) => typeof item === "string") : []
+    pendingConflictNotice: Array.isArray(raw.pendingConflictNotice) ? raw.pendingConflictNotice.filter((item) => typeof item === "string") : [],
+    ...resume ? { resume } : {}
   };
 }
 function emptyProviderState() {
@@ -6385,6 +6666,18 @@ var DualCloudSyncPlugin = class extends import_obsidian6.Plugin {
       flush
     };
   }
+  createUploadSessionHooks(providerId, checkpoint) {
+    const state = this.settings.states[providerId];
+    return {
+      getUploadSession: (path) => state.resume?.uploads[path],
+      onUploadSessionChange: async (path, session) => {
+        if (!state.resume) state.resume = { uploads: {} };
+        if (session) state.resume.uploads[path] = session;
+        else delete state.resume.uploads[path];
+        await checkpoint.onCheckpoint();
+      }
+    };
+  }
   /** Move any plaintext credentials from older versions into SecretStorage. */
   migrateLegacySecrets() {
     const legacy = this.settings;
@@ -6435,7 +6728,7 @@ var DualCloudSyncPlugin = class extends import_obsidian6.Plugin {
       }, minutes * 60 * 1e3);
     }
   }
-  createProvider(providerId = this.settings.provider, onListProgress) {
+  createProvider(providerId = this.settings.provider, onListProgress, sessionHooks) {
     if (providerId === "baidu") {
       const tokens = this.credentials.getBaiduTokens();
       if (!tokens) throw new Error("\u8BF7\u5148\u5B8C\u6210\u767E\u5EA6\u7F51\u76D8\u6388\u6743");
@@ -6449,7 +6742,11 @@ var DualCloudSyncPlugin = class extends import_obsidian6.Plugin {
         onTokenRefreshed: async (refreshed) => {
           await this.credentials.setBaiduTokens(refreshed);
         },
-        onListProgress
+        onListProgress,
+        ...sessionHooks,
+        credentialFingerprint: md5Hex(new TextEncoder().encode(
+          `baidu:${this.settings.baidu.appKey}:${this.settings.baidu.remoteBasePath}`
+        )).slice(0, 16)
       });
     }
     const cookie = this.credentials.getQuarkCookie();
@@ -6460,7 +6757,9 @@ var DualCloudSyncPlugin = class extends import_obsidian6.Plugin {
       onCookieRefreshed: async (refreshed) => {
         await this.credentials.setQuarkCookie(refreshed);
       },
-      onListProgress
+      onListProgress,
+      ...sessionHooks,
+      credentialFingerprint: md5Hex(new TextEncoder().encode(`quark:${cookie}`)).slice(0, 16)
     });
   }
   async testConnection() {
@@ -6638,6 +6937,7 @@ var DualCloudSyncPlugin = class extends import_obsidian6.Plugin {
     const progressNotice = new SyncProgressNotice(this.syncStatusBar);
     progressNotice.show("\u7B49\u5F85\u786E\u8BA4\u540C\u6B65\u2026");
     const checkpoint = this.createCheckpointWriter();
+    const sessionHooks = this.createUploadSessionHooks(providerId, checkpoint);
     try {
       await runInteractiveSync({
         app: this.app,
@@ -6655,15 +6955,24 @@ var DualCloudSyncPlugin = class extends import_obsidian6.Plugin {
             onApply: (progress) => {
               hooks.onApply?.(progress);
               progressNotice.updateApply(progress);
-            }
+            },
+            onCheckpoint: checkpoint.onCheckpoint
           };
           const task = this.syncChain.then(async () => {
-            const provider = this.createProvider(providerId);
+            const provider = this.createProvider(providerId, void 0, sessionHooks);
             await provider.ensureRoot();
-            return prepareSync({
-              ...this.engineBase(providerId, mode, provider),
-              ...tracked
+            const base = this.engineBase(providerId, mode, provider);
+            const resumed = await prepareResume({
+              ...base,
+              onScan: tracked.onScan,
+              onPlan: tracked.onPlan,
+              onCheckpoint: tracked.onCheckpoint
             });
+            if (resumed) {
+              this.appendLog(providerId, "info", `\u5DF2\u4ECE\u4E0A\u6B21\u4E2D\u65AD\u5904\u7EE7\u7EED\u540C\u6B65\uFF08\u5269\u4F59 ${resumed.tasks.length} \u9879\uFF09`);
+              return resumed;
+            }
+            return prepareSync({ ...base, ...tracked });
           });
           this.syncChain = task.then(() => void 0, () => void 0);
           return task;
@@ -6726,16 +7035,23 @@ var DualCloudSyncPlugin = class extends import_obsidian6.Plugin {
   }
   async performSilentSync(providerId) {
     try {
-      const provider = this.createProvider(providerId);
+      const checkpoint = this.createCheckpointWriter();
+      const provider = this.createProvider(providerId, void 0, this.createUploadSessionHooks(providerId, checkpoint));
       await provider.ensureRoot();
       this.applyingRemote = true;
-      const checkpoint = this.createCheckpointWriter();
       let summary;
       try {
-        summary = await runSync({
+        const base = {
           ...this.engineBase(providerId, this.settings.syncMode, provider),
           onCheckpoint: checkpoint.onCheckpoint
-        });
+        };
+        const resumed = await prepareResume(base);
+        if (resumed) {
+          this.appendLog(providerId, "info", `\u5DF2\u4ECE\u4E0A\u6B21\u4E2D\u65AD\u5904\u7EE7\u7EED\u81EA\u52A8\u540C\u6B65\uFF08\u5269\u4F59 ${resumed.tasks.length} \u9879\uFF09`);
+          summary = await executeSync(resumed, { onCheckpoint: checkpoint.onCheckpoint });
+        } else {
+          summary = await runSync(base);
+        }
       } finally {
         this.applyingRemote = false;
         await checkpoint.flush();

@@ -8,7 +8,7 @@ import { exchangeBaiduCode } from './baidu/auth.ts';
 import { BaiduCloudProvider } from './baidu/client.ts';
 import { CloudActionModal } from './cloud-action-modal.ts';
 import { exportPairingCode, importPairingCode, type ShareableConfig } from './config-share.ts';
-import { sha256Hex } from './hash.ts';
+import { md5Hex, sha256Hex } from './hash.ts';
 import { isSyncablePath } from './paths.ts';
 import { ObsidianHttpRequester } from './obsidian-http.ts';
 import { normalizeQuarkCookie, QuarkQrLogin, type QuarkQrPollResult, type QuarkQrSession } from './quark/login.ts';
@@ -34,6 +34,7 @@ import {
 import { openExternalUrl } from './open-external.ts';
 import { SyncProgressNotice } from './progress-notice.ts';
 import { resolveRibbonAction } from './progress-notice-core.ts';
+import { prepareResume, type ResumeState } from './resume.ts';
 import { DualCloudSyncSettingTab } from './settings.ts';
 import {
   executeSync,
@@ -43,6 +44,8 @@ import {
   type VaultIO,
 } from './sync-engine.ts';
 import { runInteractiveSync, type InteractiveSyncSession } from './sync-modals.ts';
+import type { StoredSyncOperation } from './sync-engine.ts';
+import type { UploadSession, UploadSessionHooks } from './upload-session.ts';
 import { createVaultIO as createVaultIOFromAdapter } from './vault-io.ts';
 import { DEFAULT_SYNC_MODE, getSyncModeDefinition, isSyncMode, type SyncMode } from './sync-modes.ts';
 import type {
@@ -62,6 +65,42 @@ const SECRET_KEYS = {
   quarkCookie: 'dual-cloud-sync-quark-cookie',
 } as const;
 
+function normalizeResumeState(saved: unknown): ResumeState | undefined {
+  if (!saved || typeof saved !== 'object') return undefined;
+  const raw = saved as Partial<ResumeState>;
+  const uploads: ResumeState['uploads'] = {};
+  for (const [key, session] of Object.entries(raw.uploads ?? {})) {
+    if (session && typeof session === 'object'
+      && (session.provider === 'baidu' || session.provider === 'quark')
+      && typeof session.path === 'string'
+      && typeof session.fingerprint === 'string'
+      && typeof session.size === 'number') {
+      uploads[key] = session as UploadSession;
+    }
+  }
+  const cp = raw.checkpoint;
+  const operations = cp && typeof cp === 'object' && Array.isArray(cp.operations)
+    ? cp.operations.filter((op): op is StoredSyncOperation =>
+      !!op && typeof op === 'object'
+      && typeof (op as StoredSyncOperation).kind === 'string'
+      && typeof (op as StoredSyncOperation).path === 'string'
+      && typeof (op as StoredSyncOperation).action === 'string')
+    : [];
+  const checkpoint = cp && typeof cp === 'object' && typeof cp.fingerprint === 'string'
+    && Array.isArray(cp.pendingPaths) && operations.length > 0
+    ? {
+      fingerprint: cp.fingerprint,
+      pendingPaths: cp.pendingPaths,
+      operations,
+      completed: Number(cp.completed) || 0,
+      total: Number(cp.total) || operations.length,
+      startedAt: Number(cp.startedAt) || Date.now(),
+      updatedAt: Number(cp.updatedAt) || Date.now(),
+    }
+    : undefined;
+  return checkpoint || Object.keys(uploads).length > 0 ? { uploads, checkpoint } : undefined;
+}
+
 function normalizeProviderState(saved: unknown): ProviderSyncState {
   const raw = (saved ?? {}) as Partial<ProviderSyncState> & { eventCache?: unknown };
   const snapshots: ProviderSyncState['snapshots'] = {};
@@ -71,6 +110,7 @@ function normalizeProviderState(saved: unknown): ProviderSyncState {
       snapshots[key] = { hash: entry.hash.toLowerCase(), size: Number(entry.size) || 0 };
     }
   }
+  const resume = normalizeResumeState(raw.resume);
   return {
     initialSyncConfirmed: Boolean(raw.initialSyncConfirmed),
     lastSyncedAt: typeof raw.lastSyncedAt === 'number' ? raw.lastSyncedAt : null,
@@ -78,6 +118,7 @@ function normalizeProviderState(saved: unknown): ProviderSyncState {
     pendingConflictNotice: Array.isArray(raw.pendingConflictNotice)
       ? raw.pendingConflictNotice.filter((item): item is string => typeof item === 'string')
       : [],
+    ...(resume ? { resume } : {}),
   };
 }
 
@@ -313,6 +354,22 @@ export default class DualCloudSyncPlugin extends Plugin {
     };
   }
 
+  private createUploadSessionHooks(
+    providerId: ProviderId,
+    checkpoint: { onCheckpoint: () => Promise<void> },
+  ): UploadSessionHooks {
+    const state = this.settings.states[providerId];
+    return {
+      getUploadSession: (path) => state.resume?.uploads[path],
+      onUploadSessionChange: async (path, session) => {
+        if (!state.resume) state.resume = { uploads: {} };
+        if (session) state.resume.uploads[path] = session;
+        else delete state.resume.uploads[path];
+        await checkpoint.onCheckpoint();
+      },
+    };
+  }
+
   /** Move any plaintext credentials from older versions into SecretStorage. */
   private migrateLegacySecrets(): void {
     const legacy = this.settings as DualCloudSettings & {
@@ -376,6 +433,7 @@ export default class DualCloudSyncPlugin extends Plugin {
   private createProvider(
     providerId: ProviderId = this.settings.provider,
     onListProgress?: (files: number, directories: number) => void,
+    sessionHooks?: UploadSessionHooks,
   ): CloudProvider {
     if (providerId === 'baidu') {
       const tokens = this.credentials.getBaiduTokens();
@@ -391,6 +449,10 @@ export default class DualCloudSyncPlugin extends Plugin {
           await this.credentials.setBaiduTokens(refreshed);
         },
         onListProgress,
+        ...sessionHooks,
+        credentialFingerprint: md5Hex(new TextEncoder().encode(
+          `baidu:${this.settings.baidu.appKey}:${this.settings.baidu.remoteBasePath}`,
+        )).slice(0, 16),
       });
     }
     const cookie = this.credentials.getQuarkCookie();
@@ -402,6 +464,8 @@ export default class DualCloudSyncPlugin extends Plugin {
         await this.credentials.setQuarkCookie(refreshed);
       },
       onListProgress,
+      ...sessionHooks,
+      credentialFingerprint: md5Hex(new TextEncoder().encode(`quark:${cookie}`)).slice(0, 16),
     });
   }
 
@@ -606,6 +670,7 @@ export default class DualCloudSyncPlugin extends Plugin {
     const progressNotice = new SyncProgressNotice(this.syncStatusBar);
     progressNotice.show('等待确认同步…');
     const checkpoint = this.createCheckpointWriter();
+    const sessionHooks = this.createUploadSessionHooks(providerId, checkpoint);
     try {
       await runInteractiveSync({
         app: this.app,
@@ -624,14 +689,23 @@ export default class DualCloudSyncPlugin extends Plugin {
               hooks.onApply?.(progress);
               progressNotice.updateApply(progress);
             },
+            onCheckpoint: checkpoint.onCheckpoint,
           };
           const task = this.syncChain.then(async () => {
-            const provider = this.createProvider(providerId);
+            const provider = this.createProvider(providerId, undefined, sessionHooks);
             await provider.ensureRoot();
-            return prepareSync({
-              ...this.engineBase(providerId, mode, provider),
-              ...tracked,
+            const base = this.engineBase(providerId, mode, provider);
+            const resumed = await prepareResume({
+              ...base,
+              onScan: tracked.onScan,
+              onPlan: tracked.onPlan,
+              onCheckpoint: tracked.onCheckpoint,
             });
+            if (resumed) {
+              this.appendLog(providerId, 'info', `已从上次中断处继续同步（剩余 ${resumed.tasks.length} 项）`);
+              return resumed;
+            }
+            return prepareSync({ ...base, ...tracked });
           });
           this.syncChain = task.then(() => undefined, () => undefined);
           return task;
@@ -695,16 +769,23 @@ export default class DualCloudSyncPlugin extends Plugin {
 
   private async performSilentSync(providerId: ProviderId): Promise<void> {
     try {
-      const provider = this.createProvider(providerId);
+      const checkpoint = this.createCheckpointWriter();
+      const provider = this.createProvider(providerId, undefined, this.createUploadSessionHooks(providerId, checkpoint));
       await provider.ensureRoot();
       this.applyingRemote = true;
-      const checkpoint = this.createCheckpointWriter();
       let summary: SyncSummary;
       try {
-        summary = await runSync({
+        const base = {
           ...this.engineBase(providerId, this.settings.syncMode, provider),
           onCheckpoint: checkpoint.onCheckpoint,
-        });
+        };
+        const resumed = await prepareResume(base);
+        if (resumed) {
+          this.appendLog(providerId, 'info', `已从上次中断处继续自动同步（剩余 ${resumed.tasks.length} 项）`);
+          summary = await executeSync(resumed, { onCheckpoint: checkpoint.onCheckpoint });
+        } else {
+          summary = await runSync(base);
+        }
       } finally {
         this.applyingRemote = false;
         await checkpoint.flush();

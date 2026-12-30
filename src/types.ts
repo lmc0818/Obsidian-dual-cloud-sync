@@ -1,3 +1,4 @@
+import type { ResumeState } from './resume.ts';
 import type { SyncMode } from './sync-modes.ts';
 
 export type ProviderId = 'baidu' | 'quark';
@@ -44,6 +45,8 @@ export interface ProviderSyncState {
   /** pathKey -> last synced content hash and size (local baseline for mirror sync). */
   snapshots: Record<string, MirrorSnapshot>;
   pendingConflictNotice: string[];
+  /** Persisted resume checkpoint and in-flight multipart upload sessions. */
+  resume?: ResumeState;
 }
 
 export interface SyncLogEntry {

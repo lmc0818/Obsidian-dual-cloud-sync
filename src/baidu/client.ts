@@ -1,5 +1,6 @@
-import { md5Hex } from '../hash.ts';
+import { md5Hex, sha256Hex } from '../hash.ts';
 import { assertAllowedUrl, buildFormUrlEncoded } from '../provider.ts';
+import { isUsableUploadSession, type UploadSessionHooks } from '../upload-session.ts';
 import type {
   AccountInfo,
   CloudObject,
@@ -30,7 +31,7 @@ interface BaiduFileItem {
   md5?: string;
 }
 
-export interface BaiduClientOptions {
+export interface BaiduClientOptions extends UploadSessionHooks {
   appKey: string;
   secretKey: string;
   accessToken: string;
@@ -42,6 +43,8 @@ export interface BaiduClientOptions {
   onListProgress?: (files: number, directories: number) => void;
   /** Base delay for transient retry backoff; tests may set 0. */
   retryDelayMs?: number;
+  /** Stable fingerprint of the app/root scope; guards persisted upload sessions. */
+  credentialFingerprint?: string;
 }
 
 export class BaiduCloudProvider implements CloudProvider {
@@ -239,25 +242,74 @@ export class BaiduCloudProvider implements CloudProvider {
       blockList.push(md5Hex(new Uint8Array(0)));
     }
 
+    const contentHash = await sha256Hex(content);
+    const credential = this.options.credentialFingerprint ?? '';
+    const stored = this.options.getUploadSession?.(relativePath);
+    const resumable = isUsableUploadSession(stored, 'baidu', relativePath, contentHash, content.byteLength, credential)
+      && stored?.baidu?.chunkSize === CHUNK_SIZE
+      && stored.baidu.blockList.length === blockList.length
+      && stored.baidu.blockList.every((value, index) => value === blockList[index])
+      ? stored : undefined;
+
+    let uploadId: string | undefined;
+    let missing: unknown;
+    if (resumable?.baidu) {
+      // Ask Baidu which parts of the persisted uploadid are still missing.
+      try {
+        const resumed = this.readJson(await this.postForm(`${PAN_API}/file?method=precreate`, {
+          path: remotePath,
+          size: String(content.byteLength),
+          isdir: '0',
+          autoinit: '1',
+          rtype: '0',
+          uploadid: resumable.baidu.uploadId,
+          block_list: JSON.stringify(blockList),
+        }));
+        if (resumed.errno === 0 && resumed.return_type === 2) {
+          await this.options.onUploadSessionChange?.(relativePath, null);
+          return;
+        }
+        if (resumed.errno === 0 && resumed.return_type === 1
+          && resumed.uploadid === resumable.baidu.uploadId && Array.isArray(resumed.block_list)) {
+          uploadId = resumable.baidu.uploadId;
+          missing = resumed.block_list;
+        }
+      } catch {
+        // Expired uploadid or transient failure: restart with a fresh precreate.
+      }
+    }
+
     // rtype=0: never overwrite. Immutable content-addressed objects have unique names.
-    const precreate = this.readJson(await this.postForm(`${PAN_API}/file?method=precreate`, {
-      path: remotePath,
-      size: String(content.byteLength),
-      isdir: '0',
-      autoinit: '1',
-      rtype: '0',
-      block_list: JSON.stringify(blockList),
-    }));
-    if (precreate.errno !== 0) {
-      if (precreate.errno === -8) return; // object already present
-      throw this.authOrError(precreate.errno, `百度预创建失败：${relativePath}`);
+    if (!uploadId) {
+      if (resumable) await this.options.onUploadSessionChange?.(relativePath, null);
+      const precreate = this.readJson(await this.postForm(`${PAN_API}/file?method=precreate`, {
+        path: remotePath,
+        size: String(content.byteLength),
+        isdir: '0',
+        autoinit: '1',
+        rtype: '0',
+        block_list: JSON.stringify(blockList),
+      }));
+      if (precreate.errno !== 0) {
+        if (precreate.errno === -8) return; // object already present
+        throw this.authOrError(precreate.errno, `百度预创建失败：${relativePath}`);
+      }
+      if (precreate.return_type === 2) return; // rapid upload: content already on Baidu
+      if (precreate.return_type !== 1 || typeof precreate.uploadid !== 'string') {
+        throw new Error(`百度预创建返回异常：${relativePath}`);
+      }
+      uploadId = String(precreate.uploadid);
+      missing = precreate.block_list;
+      await this.options.onUploadSessionChange?.(relativePath, {
+        provider: 'baidu',
+        path: relativePath,
+        fingerprint: contentHash,
+        size: content.byteLength,
+        credentialFingerprint: credential,
+        baidu: { uploadId, blockList, chunkSize: CHUNK_SIZE },
+        updatedAt: Date.now(),
+      });
     }
-    if (precreate.return_type === 2) return; // rapid upload: content already on Baidu
-    if (precreate.return_type !== 1 || typeof precreate.uploadid !== 'string') {
-      throw new Error(`百度预创建返回异常：${relativePath}`);
-    }
-    const uploadId = String(precreate.uploadid);
-    const missing = precreate.block_list;
     if (!Array.isArray(missing) || missing.some((index) => !Number.isInteger(index) || index < 0 || index >= chunks.length)) {
       throw new Error(`百度返回的分片列表无效：${relativePath}`);
     }
@@ -273,10 +325,14 @@ export class BaiduCloudProvider implements CloudProvider {
       block_list: JSON.stringify(blockList),
     }));
     if (committed.errno !== 0) {
-      if (committed.errno === -8) return;
+      if (committed.errno === -8) {
+        await this.options.onUploadSessionChange?.(relativePath, null);
+        return;
+      }
       throw this.authOrError(committed.errno, `百度提交文件失败：${relativePath}`);
     }
     if (!committed.fs_id) throw new Error(`百度提交响应缺少文件标识：${relativePath}`);
+    await this.options.onUploadSessionChange?.(relativePath, null);
   }
 
   async delete(relativePath: string): Promise<void> {
